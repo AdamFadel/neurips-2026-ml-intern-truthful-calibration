@@ -221,3 +221,56 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+# ==========================================
+# Research Project Specific
+# ==========================================
+
+# Environment variables and credentials
+.env.*
+!.env.example
+secrets/
+credentials/
+*.pem
+*.key
+*.token
+
+# Model checkpoints and weights
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+*.h5
+*.keras
+
+# Datasets and downloaded archives
+data/
+datasets/
+*.zip
+*.tar
+*.tar.gz
+
+# Experiment outputs (keep folder structure)
+results/*
+!results/tables/
+!results/figures/
+!results/logs/
+
+results/tables/*
+results/figures/*
+results/logs/*
+
+!results/tables/.gitkeep
+!results/figures/.gitkeep
+!results/logs/.gitkeep
+
+# Editor and operating system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Temporary files
+*.tmp
+*.bak
+*.swp
