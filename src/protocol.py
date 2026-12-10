@@ -89,8 +89,8 @@ METRIC_SPECS: dict[str, tuple[str, str, int]] = {
 #: Within-model Spearman values transcribed from Table 1 (p22).
 #: key = (row variable, column variable); value = (rho, +/- as printed).
 #: The +/- is the paper's, not ours: no interval is computed in Stage 5.
-#: This is the 13-row subset the repository's tests and CLI use; the paper
-#: prints 24 rows.  Missing rows are not invented or silently padded.
+#: This is a 13-row subset of the paper's 24 rows; missing rows are not
+#: invented or silently padded.
 TABLE1_WITHIN: dict[tuple[str, str], tuple[float, float]] = {
     ("err", "LinCEcw(qua,5)"): (0.884, 0.007),
     ("err", "ConfECE(fix,5)"): (-0.277, 0.030),
@@ -99,9 +99,9 @@ TABLE1_WITHIN: dict[tuple[str, str], tuple[float, float]] = {
     ("LinCEcw(qua,2000)", "LinCEcw(qua,5)"): (0.895, 0.007),
     ("ConfECE(fix,2000)", "ConfECE(fix,5)"): (-0.285, 0.030),
     ("err", "LinCEcw(qua,2000)"): (0.994, 0.000),
-    ("ConfECE(fix,2000)", "ConfECE(fix,20)"): (0.660, 0.010),
-    ("err", "ConfCEcorr(qua,2000)"): (0.998, 0.001),
-    ("ConfECE(fix,20)", "ConfECE(fix,5)"): (0.660, 0.011),
+    ("ConfECE(fix,2000)", "ConfECE(fix,20)"): (-0.006, 0.033),
+    ("err", "ConfCEcorr(qua,2000)"): (0.998, 0.000),
+    ("ConfECE(fix,20)", "ConfECE(fix,5)"): (0.660, 0.019),
     ("err", "ConfCE(qua,2000)"): (0.966, 0.002),
     ("err", "ConfCE(qua,20)"): (0.045, 0.033),
     ("LinCEcw(qua,20)", "LinCEcw(qua,5)"): (0.997, 0.000),
@@ -311,7 +311,7 @@ def validate_evaluation_config(
     """Validate a metric grid against a dataset before any evaluation runs.
 
     `enforce_paper_classes=True` is the reproduction path: CIFAR-100's 100
-    classes are a paper constant, not a tunable.  The synthetic self-check
+    classes are a paper constant, not a tunable. The synthetic self-check
     passes `False` and its own 10-class fixture, and is stamped synthetic in
     the manifest; that path is plumbing, never a Table 1 result.
     """
