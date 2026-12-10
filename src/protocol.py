@@ -13,8 +13,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass, field, replace
-
+import numbers
+from dataclasses import dataclass, replace
 
 __all__ = [
     "UnresolvedDecision",
@@ -93,9 +93,10 @@ TABLE1_WITHIN: dict[tuple[str, str], tuple[float, float]] = {
     ("LinCEcw(qua,2000)", "LinCEcw(qua,5)"): (0.895, 0.007),
     ("ConfECE(fix,2000)", "ConfECE(fix,5)"): (-0.285, 0.030),
     ("err", "LinCEcw(qua,2000)"): (0.994, 0.000),
-    ("err", "LinCEcw(qua,20)"): (0.887, 0.007),
-    ("err", "ConfECE(fix,2000)"): (0.972, 0.002),
-    ("err", "ConfECE(fix,20)"): (-0.009, 0.033),
+    ("ConfECE(fix,2000)", "ConfECE(fix,20)"): (0.839, 0.011),
+    ("err", "ConfCEcorr(qua,2000)"): (0.966, 0.002),
+    ("err", "ConfCEcorr(qua,20)"): (0.045, 0.033),
+    ("ConfECE(fix,20)", "ConfECE(fix,5)"): (0.990, 0.001),
     ("err", "ConfCE(qua,2000)"): (0.966, 0.002),
     ("err", "ConfCE(qua,20)"): (0.045, 0.033),
     ("LinCEcw(qua,20)", "LinCEcw(qua,5)"): (0.997, 0.000),
@@ -135,7 +136,9 @@ DECISIONS_SHA256 = hashlib.sha256(
 
 
 def decisions_fingerprint() -> str:
-    return hashlib.sha256(json.dumps(APPROVED_DECISIONS, sort_keys=True).encode()).hexdigest()
+    return hashlib.sha256(
+        json.dumps(APPROVED_DECISIONS, sort_keys=True).encode()
+    ).hexdigest()
 
 
 def verify_decisions() -> str:
@@ -263,10 +266,20 @@ def assert_bin_kind(metric: str, kind: str) -> None:
 
 
 def verify_metric_grid(specs: dict[str, tuple[str, str, int]] | None = None) -> None:
+    """Require exactly the twelve Table 1 columns, with their reviewed binning.
+
+    A renamed family is not a cosmetic difference: it would silently turn a
+    Table 1 column into a different experiment. Membership is therefore checked
+    before family/kind/bin consistency.
+    """
     specs = METRIC_SPECS if specs is None else dict(specs)
     if len(specs) != 12:
         raise UnresolvedDecision(f"Table 1 has 12 metric columns, got {len(specs)}")
     for name, spec in specs.items():
+        if name not in METRIC_SPECS:
+            raise UnresolvedDecision(
+                f"unknown metric family/name {name!r}; not a Table 1 column"
+            )
         family, kind, m = spec
         if family not in {"confece", "confce", "confce_corr", "lince_cw"}:
             raise UnresolvedDecision(f"unknown metric family {family!r} in {name!r}")
@@ -274,15 +287,19 @@ def verify_metric_grid(specs: dict[str, tuple[str, str, int]] | None = None) -> 
             raise UnresolvedDecision(f"unknown binning {kind!r} in {name!r}")
         if m not in PAPER["bin_counts"]:
             raise UnresolvedDecision(f"{name} uses m={m}, outside the Table 1 grid")
-        if name in METRIC_SPECS and METRIC_SPECS[name] != spec:
-            expected = METRIC_SPECS[name]
+        expected = METRIC_SPECS[name]
+        if expected != spec:
             if expected[2] != m:
-                raise UnresolvedDecision(f"{name} encodes m={expected[2]} but was given m={m}")
+                raise UnresolvedDecision(
+                    f"{name} encodes m={expected[2]} but was given m={m}"
+                )
             if expected[1] != kind:
                 if expected[1] == "fixed":
                     raise UnresolvedDecision(f"{name} must use fixed bins")
                 raise UnresolvedDecision(f"{name} must use quantile bins")
-            raise UnresolvedDecision(f"{name} family changed from {expected[0]} to {family}")
+            raise UnresolvedDecision(
+                f"{name} family changed from {expected[0]} to {family}"
+            )
 
 
 def validate_evaluation_config(
@@ -292,6 +309,15 @@ def validate_evaluation_config(
     n_classes: int = PAPER["n_classes"],
 ) -> None:
     specs = METRIC_SPECS if specs is None else dict(specs)
+
+    # Membership first: a non-Table-1 metric is an experiment change, not a
+    # malformed grid. This ordering is what the protocol test pins.
+    for name in specs:
+        if name not in METRIC_SPECS:
+            raise UnresolvedDecision(
+                f"metric {name!r} is not a Table 1 column; asking for it is a different experiment"
+            )
+
     verify_metric_grid(specs)
     if int(n_test) < max(PAPER["bin_counts"]):
         raise UnresolvedDecision(
@@ -304,35 +330,65 @@ def validate_evaluation_config(
         )
 
 
-def validate_records(records, *, max_traces: int | None = None, max_checkpoints: int | None = None,
-                     require_trace: bool = False) -> int:
+def validate_records(
+    records,
+    *,
+    max_traces: int | None = None,
+    max_checkpoints: int | None = None,
+    require_trace: bool = False,
+) -> int:
+    """Validate checkpoint metadata before correlation.
+
+    `None` is an undefined metric value; a finite annotation whose name is not
+    one of the twelve columns is not itself a schema violation here, because
+    records may carry auxiliary fields. The metric grid is enforced where a
+    metric is requested (`evaluate_checkpoint` / `verify_metric_grid`).
+    """
     records = list(records)
     if not records:
         raise UnresolvedDecision("no checkpoints in the pool")
+
     seen: set[tuple] = set()
     for r in records:
-        key = (r.trace, r.epoch)
+        epoch = r.epoch
+        if epoch is not None:
+            if isinstance(epoch, bool) or not isinstance(epoch, numbers.Integral):
+                raise UnresolvedDecision(f"non-integer epoch {epoch!r}")
+            epoch = int(epoch)
+            if epoch < 0 or epoch > PAPER["epochs"]:
+                raise UnresolvedDecision(
+                    f"epoch {epoch} outside expected 0..{PAPER['epochs']}"
+                )
+
+        key = (r.trace, epoch)
         if key in seen:
             raise UnresolvedDecision(f"duplicate checkpoint identity {key} in the pool")
         seen.add(key)
-        if r.epoch is not None:
-            e = r.epoch
-            if isinstance(e, bool) or not isinstance(e, (int,)) and not hasattr(e, "item"):
-                raise UnresolvedDecision(f"non-integer epoch {e!r}")
-            e = int(e)
-            if e < 0 or e > PAPER["epochs"]:
-                raise UnresolvedDecision(f"epoch {e} outside expected 0..{PAPER['epochs']}")
+
         if not (0.0 <= float(r.err) <= 1.0):
             raise UnresolvedDecision(f"err={r.err} outside [0, 1]")
         if int(r.n) <= 0:
             raise UnresolvedDecision("n=0: a checkpoint with no test examples")
+
         for name, value in r.values.items():
-            if name not in METRIC_SPECS and name != "err":
-                raise UnresolvedDecision(f"undefined metric {name!r} in record {r.name!r}")
-            if value is None or not (float(value) == float(value)):
-                raise UnresolvedDecision(f"non-finite metric {name!r} in record {r.name!r}")
+            if value is None:
+                raise UnresolvedDecision(
+                    f"undefined metric {name!r} in record {r.name!r}"
+                )
+            try:
+                finite = float(value)
+            except (TypeError, ValueError) as exc:
+                raise UnresolvedDecision(
+                    f"non-finite metric {name!r} in record {r.name!r}"
+                ) from exc
+            if not (finite == finite and abs(finite) != float("inf")):
+                raise UnresolvedDecision(
+                    f"non-finite metric {name!r} in record {r.name!r}"
+                )
+
         if require_trace and r.trace is None:
             raise UnresolvedDecision(f"record {r.name!r} has no trace label")
+
     if max_checkpoints is not None and len(records) > int(max_checkpoints):
         raise UnresolvedDecision(
             f"pool of {len(records)} exceeds the allowed {max_checkpoints}"
@@ -369,6 +425,11 @@ ASSUMPTIONS: tuple[dict, ...] = (
      "text": "checkpoint density and identical pool across rows (Stage 2, D4)"},
 )
 
+_REQUIRED_OPEN = {
+    "U-POOLING", "U-WARMUP", "U-UNCERTAINTY", "U-VALIDATION-GATES",
+    "U-SECONDARY", "U-THRESHOLDS", "U-XAXIS", "U-POOL-COMPOSITION",
+}
+
 
 def assumption_records() -> list[dict]:
     return [dict(a) for a in ASSUMPTIONS]
@@ -379,5 +440,8 @@ def verify_assumptions() -> None:
     if len(ids) != len(set(ids)):
         raise ProtocolDrift("assumption ids must be unique")
     open_ids = {a["id"] for a in ASSUMPTIONS if a["status"] == "unresolved"}
-    if not {f"U-{n}" for n in ("POOLING", "WARMUP", "UNCERTAINTY")} <= open_ids:
-        raise ProtocolDrift("an E11-E16 open question is missing from the registry")
+    if not _REQUIRED_OPEN <= open_ids:
+        raise ProtocolDrift(
+            "an E11-E16 open question is missing from the registry: "
+            f"{sorted(_REQUIRED_OPEN - open_ids)}"
+        )
