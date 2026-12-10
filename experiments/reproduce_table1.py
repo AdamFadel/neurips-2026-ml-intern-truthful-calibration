@@ -78,7 +78,7 @@ def _warmup_from_spec(spec: str):
     )
 
 
-def _synthetic_checkpoints(directory: Path, n_traces: int = 3, epochs: int = 3, k: int = 10,
+def _synthetic_checkpoints(directory: Path, n_traces: int = 3, epochs: int = 4, k: int = 10,
                            n_val: int = 2000, n_test: int = 2000, seed: int = 0) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(seed)
