@@ -85,19 +85,25 @@ def _synthetic_checkpoints(directory: Path, n_traces: int = 3, epochs: int = 4, 
     for t in range(n_traces):
         val_y = rng.integers(0, k, n_val)
         test_y = rng.integers(0, k, n_test)
+        test_base = rng.standard_normal((n_test, k)).astype(np.float32) * 1.1
+
         for e in range(epochs):
             scale = 1.0 + 0.5 * e + 0.2 * t
             val_z = rng.standard_normal((n_val, k)).astype(np.float32) * scale
-            test_z = rng.standard_normal((n_test, k)).astype(np.float32) * 1.1
 
             # Fixture-only invariant: argmax/error must vary within every trace,
-            # otherwise a per-trace rank correlation is undefined. Temperature
+            # otherwise per-trace rank correlation is undefined. Temperature
             # scaling cannot alter argmax, so the variation has to be in the
-            # synthetic test logits themselves. Item 0 is wrong at epoch 0 and
-            # correct afterwards, which changes err by at least 1/n_test.
-            test_z[0, :] = -10.0
-            forced = test_y[0] if e > 0 else (test_y[0] + 1) % k
-            test_z[0, forced] = 10.0
+            # synthetic test logits themselves. A fixed 64-item block is made
+            # correct, then 1..4 of its items are made wrong at epochs 0..3;
+            # err therefore differs by 1/2000 in every trace.
+            test_z = test_base.copy()
+            block = min(64, n_test)
+            test_z[:block, :] = -10.0
+            test_z[np.arange(block), test_y[:block]] = 10.0
+            forced = min(e + 1, block)
+            test_z[:forced, :] = -10.0
+            test_z[np.arange(forced), (test_y[:forced] + 1) % k] = 10.0
 
             cp = data.Checkpoint(
                 name=f"syn{t}__epoch{e:03d}",
