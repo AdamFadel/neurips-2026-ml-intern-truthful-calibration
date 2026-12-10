@@ -1,0 +1,6 @@
+-r requirements.txt
+
+# Test-only dependencies. Keep these out of the runtime requirements so a
+# reproduction run does not need property-based testing libraries.
+pytest>=8
+hypothesis>=6
