@@ -1,39 +1,37 @@
-"""Reproduce Table 1's within-model Spearman column from checkpoint logits.
+"""Reproduce the within-model column of Table 1 (arXiv:2510.06388v2, p22).
 
-Input: a directory of .npz checkpoints named ``<trace>__epoch<NNN>.npz``, each
-holding validation and test logits plus their labels (see src/data.py). Output:
-metrics.csv, correlations.csv and manifest.json (see src/reporting.py).
+This script does not train and does not download. It evaluates checkpoints you
+already have, using the approved metric implementation, and refuses to produce
+a number when a protocol decision is unresolved.
 
-Nothing is trained, downloaded or synthesised into a result here. If no
-checkpoints are supplied the script says so and exits with code 3 rather than
-fabricating a pool. ``--self-check`` exists only to exercise the plumbing on
-synthetic logits; it is labelled synthetic in the manifest and must never be
-read as a reproduction.
+Usage
+-----
+    python experiments/reproduce_table1.py --logits-dir data/checkpoints \
+        --out results/ --aggregation pooled
 
-Protocol discipline: the approved decisions are verified before any work
-(protocol.verify_decisions / verify_assumptions / verify_metric_grid), the
-unresolved ones are required by name, and uncertainty estimation is refused.
+Without --logits-dir it exits 3 and says why: there are no original artifacts
+(Stage 4, class D), so a number can only come from a re-training that has not
+been run.
+
+`--self-check` runs the whole pipeline on synthetic checkpoints to verify the
+plumbing. Its manifest is stamped `synthetic: true` and `mode: self-check`, and
+the CLI prints a warning, so such a run can never be cited as a reproduction.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
 import numpy as np
 
-if __package__ in (None, ""):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-from src import calibration, evaluation, protocol, reporting  # noqa: E402
-from src.data import (  # noqa: E402
-    Checkpoint,
-    DataError,
-    discover_checkpoints,
-    save_checkpoint,
-    sha256_file,
-)
+from src import calibration, data, evaluation, protocol, reporting  # noqa: E402
 
 EXIT_OK = 0
 EXIT_PROTOCOL = 2
@@ -42,249 +40,226 @@ EXIT_MISSING_ARTIFACTS = 3
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+        description="Evaluate Table 1 (within-model) from existing checkpoints.",
+        epilog="E13 is unresolved: no confidence interval is produced.",
     )
     p.add_argument("--logits-dir", type=Path, default=None,
-                   help="directory of .npz checkpoints (val/test logits); required for a reproduction")
-    p.add_argument("--out", type=Path, default=Path("results/table1"), help="output directory")
-    p.add_argument("--aggregation", choices=evaluation.AGGREGATIONS, required=True,
-                   help="checkpoint aggregation; E11 is unresolved, so it must be named")
+                   help="directory of '<trace>__epoch<N>.npz' checkpoints")
+    p.add_argument("--out", type=Path, default=Path("results/table1"),
+                   help="output directory for metrics.csv, correlations.csv, manifest.json")
+    p.add_argument("--aggregation", choices=("pooled", "per_trace_mean"), required=True,
+                   help="E11: the paper does not state which it used; choose one")
     p.add_argument("--warmup", default="none",
-                   help="'none' or 'drop_first:K' (E12 is unresolved; recorded as an assumption)")
-    p.add_argument("--seed", type=int, default=0, help="tie-breaking seed (E4)")
-    p.add_argument("--tie-policy", choices=("seeded_uniform", "stable_index"),
-                   default="seeded_uniform")
-    p.add_argument("--expect-classes", type=int, default=None)
-    p.add_argument("--expect-val", type=int, default=None)
-    p.add_argument("--expect-test", type=int, default=None)
+                   help="'none' (assumption, recorded) or 'drop_first:<n>'")
+    p.add_argument("--tie-policy", default="seeded_uniform",
+                   choices=("seeded_uniform", "stable_index"),
+                   help="E4: tie order for quantile bins")
+    p.add_argument("--seed", type=int, default=0, help="seed for tie-breaking")
+    p.add_argument("--expect-classes", type=int, default=protocol.PAPER["n_classes"])
+    p.add_argument("--expect-val", type=int, default=protocol.PAPER["n_val"])
+    p.add_argument("--expect-test", type=int, default=protocol.PAPER["n_test"])
     p.add_argument("--self-check", action="store_true",
-                   help="run end-to-end on synthetic logits (plumbing only, not a reproduction)")
+                   help="run on synthetic checkpoints; NOT a reproduction")
     p.add_argument("--quiet", action="store_true")
     return p
 
 
-def parse_warmup(text: str) -> protocol.WarmupPolicy:
-    if text == "none":
+def _warmup_from_spec(spec: str):
+    if spec == "none":
         return protocol.warmup_none()
-    if text.startswith("drop_first:"):
+    if spec.startswith("drop_first:"):
+        raw = spec.split(":", 1)[1]
         try:
-            return protocol.warmup_drop_first(int(text.split(":", 1)[1]))
+            return protocol.warmup_drop_first(int(raw))
         except ValueError as exc:
-            raise protocol.UnresolvedDecision(
-                f"bad warm-up policy {text!r}: expected 'none' or 'drop_first:<k>' "
-                "(the paper's warm-up rule is unresolved, E12)"
-            ) from exc
+            raise protocol.UnresolvedDecision(f"bad warm-up spec {spec!r}: {exc}") from exc
     raise protocol.UnresolvedDecision(
-        f"bad warm-up policy {text!r}: expected 'none' or 'drop_first:<k>' "
-        "(the paper's warm-up rule is unresolved, E12)"
+        f"bad warm-up spec {spec!r}; expected 'none' or 'drop_first:<n>'"
     )
 
 
-def synthetic_checkpoints(dest: Path, *, n_traces=3, n_epochs=4, n_val=2000,
-                          n_test=2000, k=10, seed=0) -> list[Path]:
-    """Synthetic checkpoints for --self-check only. Never a reported result."""
+def _synthetic_checkpoints(directory: Path, n_traces: int = 3, epochs: int = 3, k: int = 10,
+                           n_val: int = 2000, n_test: int = 2000, seed: int = 0) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(seed)
-    dest.mkdir(parents=True, exist_ok=True)
-    paths = []
     for t in range(n_traces):
-        scale = 1.0 + 1.5 * t
-        for e in range(n_epochs):
-            strength = scale * (1.0 - 0.35 * e)
-            y_val = rng.integers(0, k, size=n_val)
-            y_test = rng.integers(0, k, size=n_test)
-            val = rng.standard_normal((n_val, k)) + strength * np.eye(k)[y_val]
-            test = rng.standard_normal((n_test, k)) + strength * np.eye(k)[y_test]
-            cp = Checkpoint(
+        val_y = rng.integers(0, k, n_val)
+        test_y = rng.integers(0, k, n_test)
+        for e in range(epochs):
+            scale = 1.0 + 0.5 * e + 0.2 * t
+            val_z = rng.standard_normal((n_val, k)).astype(np.float32) * scale
+            test_z = rng.standard_normal((n_test, k)).astype(np.float32) * 1.1
+            cp = data.Checkpoint(
                 name=f"syn{t}__epoch{e:03d}",
-                val_logits=val, val_labels=y_val,
-                test_logits=test, test_labels=y_test,
-                trace=f"syn{t}", epoch=e,
+                val_logits=val_z, val_labels=val_y,
+                test_logits=test_z, test_labels=test_y,
             )
-            path = dest / f"syn{t}__epoch{e:03d}.npz"
-            save_checkpoint(path, cp)
-            paths.append(path)
-    return paths
+            data.save_checkpoint(directory / f"syn{t}__epoch{e:03d}.npz", cp)
 
 
-def run(
-    logits_dir: Path,
-    out_dir: Path,
-    *,
-    aggregation: str,
-    warmup: protocol.WarmupPolicy,
-    seed: int = 0,
-    tie_policy: str = "seeded_uniform",
-    expect_classes: int | None = None,
-    expect_val: int | None = None,
-    expect_test: int | None = None,
-    synthetic: bool = False,
-    quiet: bool = False,
-) -> dict:
-    """Load -> fit T on validation -> evaluate test -> correlate -> write."""
-    # 1. Approved decisions must still match what was approved.
+def run(logits_dir, out_dir, *, aggregation, warmup, expect_classes, expect_val, expect_test,
+        synthetic: bool, tie_policy: str = "seeded_uniform", seed: int = 0, quiet: bool = False) -> dict:
+    """Full pipeline. Returns the manifest written to `out_dir`."""
+    logits_dir, out_dir = Path(logits_dir), Path(out_dir)
+
+    protocol.validate_evaluation_config(n_test=expect_test, n_classes=expect_classes)
     protocol.verify_decisions()
     protocol.verify_assumptions()
-    protocol.verify_metric_grid(protocol.METRIC_SPECS)
 
-    # 2. Unresolved decisions must be named, never defaulted.
-    cfg = protocol.ProtocolConfig(
-        aggregation=aggregation, warmup=warmup, uncertainty=None,
-        tie_policy=tie_policy, seed=seed,
-    )
-    cfg.validate_values()
-    cfg.require("aggregation", "warmup")
-    cfg.assert_uncertainty_disabled()
-
-    protocol.validate_evaluation_config(
-        protocol.METRIC_SPECS,
-        n_test=expect_test if expect_test is not None else protocol.PAPER["n_test"],
-        n_classes=expect_classes if expect_classes is not None else protocol.PAPER["n_classes"],
+    checkpoints = data.discover_checkpoints(
+        logits_dir, expect_classes=expect_classes, expect_val=expect_val, expect_test=expect_test
     )
 
-    # 3. Load. discover_checkpoints raises DataError on a missing/empty directory.
-    checkpoints = discover_checkpoints(
-        logits_dir,
-        expect_classes=expect_classes,
-        expect_val=expect_val,
-        expect_test=expect_test,
-    )
-
-    # 4. Per checkpoint: temperature on validation, evaluate on test.
     records = []
     fits = []
-    inputs = {}
     for cp in checkpoints:
+        if not warmup.keep(cp.epoch if cp.epoch is not None else 0, protocol.PAPER["epochs"]):
+            continue
+        # Temperature is fitted on validation logits only; test labels never enter.
         fit = calibration.fit_temperature(cp.val_logits, cp.val_labels)
-        fits.append(fit)
         test_probs = calibration.apply_temperature(cp.test_logits, fit.temperature)
-        records.append(
-            evaluation.evaluate_checkpoint(
-                test_probs,
-                cp.test_labels,
-                specs=protocol.METRIC_SPECS,
-                name=cp.name,
-                trace=cp.trace,
-                epoch=cp.epoch,
-                temperature=fit.temperature,
-                seed=seed,
-                tie_policy=tie_policy,
-            )
+        rec = evaluation.evaluate_checkpoint(
+            test_probs,
+            cp.test_labels,
+            specs=protocol.METRIC_SPECS,
+            tie_policy=tie_policy,
+            seed=seed,
+            name=cp.name,
+            trace=cp.trace,
+            epoch=cp.epoch,
+            temperature=fit.temperature,
         )
-        inputs[Path(cp.name + ".npz").name] = cp.source_sha256
+        records.append(rec)
+        fits.append({"name": cp.name, **fit.describe()})
 
-    # 5. Warm-up is an explicit policy; validate the surviving pool.
-    kept = [r for i, r in enumerate(records) if warmup.keep(r.epoch, i)]
-    if len(kept) < 3:
-        raise evaluation.EvaluationError(
-            f"warm-up policy left {len(kept)} checkpoints; at least 3 are needed"
+    if not records:
+        raise protocol.UnresolvedDecision(
+            "the warm-up policy removed every checkpoint; nothing to correlate"
         )
-    protocol.validate_records(kept, require_trace=True)
 
-    # 6. Correlations for every Table 1 pair that the pool can support.
+    protocol.validate_records(
+        records, max_traces=protocol.PAPER["within_traces"],
+        max_checkpoints=protocol.PAPER["within_traces"] * protocol.PAPER["epochs"],
+        require_trace=aggregation == "per_trace_mean",
+    )
+
     correlations = [
-        evaluation.correlate(kept, a, b, aggregation=aggregation)
+        evaluation.correlate(records, a, b, aggregation=aggregation)
         for (a, b) in protocol.TABLE1_PAIRS
     ]
 
+    cfg = protocol.ProtocolConfig(
+        aggregation=aggregation, warmup=warmup, tie_policy=tie_policy, seed=seed
+    )
+    cfg.validate_values()
+    cfg.assert_uncertainty_disabled()
+
     manifest = {
-        "paper": protocol.PAPER["arxiv"],
-        "mode": "self-check (synthetic, not a reproduction)" if synthetic else "reproduction",
+        "mode": ("self-check (synthetic data, not a reproduction)" if synthetic
+                 else "evaluation of supplied checkpoints"),
         "synthetic": bool(synthetic),
-        "decisions": {k: v[0] for k, v in protocol.DECISION_STATUS.items()},
-        "unresolved_decisions": dict(protocol.UNRESOLVED_DECISIONS),
-        "inputs": inputs,
-        "n_inputs": len(checkpoints),
-        "n_checkpoints_kept": len(kept),
-        "n_degenerate_fits": int(sum(f.degenerate for f in fits)),
-        "n_nonconverged_fits": int(sum(not f.converged for f in fits)),
+        "paper": protocol.PAPER["arxiv"],
+        "table": protocol.PAPER["table"],
+        "logits_dir": str(logits_dir.resolve()),
+        "n_checkpoints_found": len(checkpoints),
+        "n_checkpoints_kept": len(records),
         "fit_settings": {
-            "beta_bounds": list(calibration.DEFAULT_BETA_BOUNDS),
-            "gtol": calibration.DEFAULT_GTOL,
             "fitted_on": "validation logits only",
+            "method": "L-BFGS-B on beta = 1/T with analytic gradient",
+            "gtol": calibration.DEFAULT_GTOL,
+            "beta_bounds": list(calibration.DEFAULT_BETA_BOUNDS),
+            "n_degenerate": sum(1 for f in fits if f["degenerate"]),
+            "n_at_bound": sum(1 for f in fits if f["at_bound"]),
+            "n_not_converged": sum(1 for f in fits if not f["converged"]),
         },
-        "paper_constants": {k: v for k, v in protocol.PAPER.items() if k != "architectures"},
+        "decisions": {k: v[0] for k, v in protocol.DECISION_STATUS.items()},
+        "decisions_sha256": protocol.verify_decisions(),
+        "unresolved_decisions": sorted(protocol.UNRESOLVED_DECISIONS),
         "uncertainty": None,
-        "note": "E13 is unresolved: no +/- column is produced. paper_pm in correlations.csv is the paper's own value.",
+        "notes": [
+            "no confidence interval is reported: E13 is unresolved",
+            "paper rho and reproduced rho are separate columns in correlations.csv",
+        ],
     }
 
-    # 7. Write machine-readable outputs.
     outputs = reporting.write_run(
         out_dir,
-        records=kept,
+        records=records,
         correlations=correlations,
         manifest=manifest,
         reference=protocol.TABLE1_WITHIN,
-        metric_columns=protocol.METRIC_SPECS.keys(),
         protocol=cfg.describe(),
         assumptions=protocol.assumption_records(),
     )
 
+    body = json.loads((out_dir / "manifest.json").read_text())
     if not quiet:
-        print(f"mode: {manifest['mode']}")
-        print(f"checkpoints: {len(kept)}/{len(records)} kept; degenerate fits: {manifest['n_degenerate_fits']}")
-        print(f"{'pair':<46}{'rho':>9}{'paper':>9}{'delta':>9}")
-        for row in correlations:
-            ref = protocol.TABLE1_WITHIN.get(tuple(row.pair))
-            paper = "" if ref is None else format(ref[0], ".3f")
-            delta = "" if ref is None else format(row.rho - ref[0], "+.3f")
-            print(f"{row.pair[0] + ' ~ ' + row.pair[1]:<46}{row.rho:>9.3f}{paper:>9}{delta:>9}")
-        for key in ("metrics", "correlations", "manifest"):
-            print(f"wrote {outputs[key]}")
-        print(f"content sha256: {outputs['content_sha256']}")
+        print(f"checkpoints evaluated: {len(records)} (of {len(checkpoints)} found)")
+        print(f"aggregation: {aggregation}")
+        print("caveat: this run reports point estimates only; the paper's +/- is not reproduced")
+        if synthetic:
+            print("WARNING: synthetic self-check. These numbers are not a reproduction of Table 1.")
+        print(f"written: {out_dir}")
 
-    return {"outputs": outputs, "records": kept, "correlations": correlations, "manifest": manifest}
-
-
-def _missing_artifacts_message() -> str:
-    return (
-        "no original artifacts supplied.\n"
-        "  This repository does not contain the authors' checkpoints or logits, and nothing is\n"
-        "  downloaded automatically. Provide a directory of .npz checkpoints named\n"
-        "  '<trace>__epoch<NNN>.npz' with val_logits/val_labels/test_logits/test_labels via\n"
-        "  --logits-dir, or run --self-check to exercise the pipeline on synthetic data."
-    )
+    result = {
+        "outputs": outputs,
+        "manifest": body,
+        "records": records,
+        "correlations": correlations,
+        "fits": fits,
+    }
+    return result
 
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
-
-    if not args.self_check and args.logits_dir is None:
-        print(_missing_artifacts_message(), file=sys.stderr)
-        return EXIT_MISSING_ARTIFACTS
-
     try:
-        warmup = parse_warmup(args.warmup)
-        logits_dir = args.logits_dir
-        expect_classes, expect_val, expect_test = args.expect_classes, args.expect_val, args.expect_test
-
-        if args.self_check:
-            logits_dir = Path(args.out) / "synthetic-logits"
-            synthetic_checkpoints(logits_dir, seed=args.seed)
-            expect_classes, expect_val, expect_test = 10, 2000, 2000
-            if not args.quiet:
-                print("self-check: synthetic logits; these numbers are not a reproduction")
-
-        run(
-            logits_dir,
-            args.out,
-            aggregation=args.aggregation,
-            warmup=warmup,
-            seed=args.seed,
-            tie_policy=args.tie_policy,
-            expect_classes=expect_classes,
-            expect_val=expect_val,
-            expect_test=expect_test,
-            synthetic=args.self_check,
-            quiet=args.quiet,
-        )
-    except DataError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return EXIT_MISSING_ARTIFACTS
-    except (protocol.UnresolvedDecision, protocol.ProtocolDrift,
-            evaluation.EvaluationError, calibration.CalibrationError) as exc:
+        warmup = _warmup_from_spec(args.warmup)
+    except protocol.UnresolvedDecision as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_PROTOCOL
-    return EXIT_OK
+
+    try:
+        if args.self_check:
+            work = Path(args.out) / "synthetic-logits"
+            _synthetic_checkpoints(work)
+            run(
+                work, args.out, aggregation=args.aggregation, warmup=warmup,
+                expect_classes=10, expect_val=2000, expect_test=2000,
+                synthetic=True, tie_policy=args.tie_policy, seed=args.seed,
+                quiet=args.quiet,
+            )
+            return EXIT_OK
+
+        if args.logits_dir is None:
+            print(
+                "error: no original artifacts supplied.\n"
+                "There are no released checkpoints or logits for this paper (Stage 4, "
+                "class D), so nothing is evaluated. Supply --logits-dir with "
+                "'<trace>__epoch<N>.npz' files produced by a re-training, or use "
+                "--self-check to test the plumbing only.",
+                file=sys.stderr,
+            )
+            return EXIT_MISSING_ARTIFACTS
+
+        if not Path(args.logits_dir).is_dir():
+            print(f"error: checkpoint directory does not exist: {args.logits_dir}",
+                  file=sys.stderr)
+            return EXIT_MISSING_ARTIFACTS
+
+        run(
+            args.logits_dir, args.out, aggregation=args.aggregation, warmup=warmup,
+            expect_classes=args.expect_classes, expect_val=args.expect_val,
+            expect_test=args.expect_test, synthetic=False, tie_policy=args.tie_policy,
+            seed=args.seed, quiet=args.quiet,
+        )
+        return EXIT_OK
+    except data.DataError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_MISSING_ARTIFACTS
+    except protocol.UnresolvedDecision as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_PROTOCOL
 
 
 if __name__ == "__main__":
