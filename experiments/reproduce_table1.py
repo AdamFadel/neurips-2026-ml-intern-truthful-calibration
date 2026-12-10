@@ -89,6 +89,16 @@ def _synthetic_checkpoints(directory: Path, n_traces: int = 3, epochs: int = 4, 
             scale = 1.0 + 0.5 * e + 0.2 * t
             val_z = rng.standard_normal((n_val, k)).astype(np.float32) * scale
             test_z = rng.standard_normal((n_test, k)).astype(np.float32) * 1.1
+
+            # Fixture-only invariant: argmax/error must vary within every trace,
+            # otherwise a per-trace rank correlation is undefined. Temperature
+            # scaling cannot alter argmax, so the variation has to be in the
+            # synthetic test logits themselves. Item 0 is wrong at epoch 0 and
+            # correct afterwards, which changes err by at least 1/n_test.
+            test_z[0, :] = -10.0
+            forced = test_y[0] if e > 0 else (test_y[0] + 1) % k
+            test_z[0, forced] = 10.0
+
             cp = data.Checkpoint(
                 name=f"syn{t}__epoch{e:03d}",
                 val_logits=val_z, val_labels=val_y,
