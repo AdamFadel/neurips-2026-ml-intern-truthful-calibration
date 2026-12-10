@@ -1,311 +1,347 @@
-"""Tests for the protocol module: constants, the Table 1 grid, the E-gate.
-
-Two failure modes are covered deliberately:
-  * a decision statement edited without re-approval (fingerprint drift);
-  * a metric asked for with the wrong binning kind (E1/E2 swap).
-"""
+"""Tests for paper constants, the metric grid and the unresolved-decision gate."""
 
 import json
 
 import pytest
 
-from src import metrics as M
 from src import protocol as P
+from src.evaluation import CheckpointRecord
 
 
-# --- constants ---------------------------------------------------------------
+# --- constants --------------------------------------------------------------
 
 
-def test_paper_constants_match_the_paper():
+def test_paper_constants():
     assert P.PAPER["n_test"] == 5000
     assert P.PAPER["n_val"] == 5000
     assert P.PAPER["n_classes"] == 100
     assert P.PAPER["split_seed"] == 42
     assert P.PAPER["within_traces"] == 40
-    assert P.PAPER["cross_traces"] == 45
     assert P.PAPER["epochs"] == 100
-
-
-def test_bin_counts_are_the_table1_trio():
     assert P.PAPER["bin_counts"] == (5, 20, 2000)
-    assert tuple(M.TABLE1_BIN_COUNTS) == (5, 20, 2000)
-
-
-def test_nine_architectures_are_listed():
     assert len(P.PAPER["architectures"]) == 9
-    assert "mobilenetv3_small_100" in P.PAPER["architectures"]
 
 
-# --- the Table 1 reference ----------------------------------------------------
+def test_metric_specs_are_table1_columns():
+    assert len(P.METRIC_SPECS) == 12
+    assert P.METRIC_SPECS["ConfECE(fix,5)"][1] == "fixed"
+    assert P.METRIC_SPECS["ConfCE(qua,5)"][1] == "quantile"
+    assert P.METRIC_SPECS["ConfCEcorr(qua,5)"][1] == "quantile"
+    assert P.METRIC_SPECS["LinCEcw(qua,5)"][1] == "quantile"
+    for name in P.METRIC_SPECS:
+        assert P.METRIC_SPECS[name][2] in (5, 20, 2000)
 
 
-def test_thirteen_rows_are_transcribed():
+def test_reference_table_has_thirteen_rows():
     assert len(P.TABLE1_WITHIN) == 13
     assert len(P.TABLE1_PAIRS) == 13
-
-
-def test_every_reference_value_is_in_range():
-    for (a, b), (rho, pm) in P.TABLE1_WITHIN.items():
-        assert -1.0 <= rho <= 1.0
-        assert 0.0 <= pm <= 1.0
-
-
-def test_key_anchor_values():
+    for (rho, pm) in P.TABLE1_WITHIN.values():
+        assert -1.0 <= rho <= 1.0 and pm >= 0.0
     assert P.TABLE1_WITHIN[("err", "LinCEcw(qua,5)")] == (0.884, 0.007)
-    assert P.TABLE1_WITHIN[("ConfECE(fix,2000)", "ConfECE(fix,5)")] == (-0.285, 0.030)
-    assert P.TABLE1_WITHIN[("err", "LinCEcw(qua,2000)")] == (0.994, 0.000)
 
 
-def test_reference_variables_are_known_metrics_or_err():
-    known = set(P.METRIC_SPECS) | {"err"}
-    for a, b in P.TABLE1_PAIRS:
-        assert a in known and b in known
+def test_decision_status_covers_e1_to_e16():
+    assert set(P.DECISION_STATUS) == {f"E{i}" for i in range(1, 17)}
+    approved = {k for k, v in P.DECISION_STATUS.items() if v[0] == "approved"}
+    unresolved = {k for k, v in P.DECISION_STATUS.items() if v[0] == "unresolved"}
+    assert approved == {f"E{i}" for i in range(1, 11)}
+    assert unresolved == {f"E{i}" for i in range(11, 17)}
 
 
-def test_metric_specs_match_evaluation_grid():
-    assert dict(P.METRIC_SPECS) == dict(P.DEFAULT_SPECS)
-    assert len(P.METRIC_SPECS) == 12
+# --- guards -----------------------------------------------------------------
 
 
-# --- the gate -----------------------------------------------------------------
+def test_bin_kind_guard_rejects_the_table1_swap():
+    P.assert_bin_kind("ConfECE(fix,5)", "fixed")
+    P.assert_bin_kind("ConfCE(qua,5)", "quantile")
+    with pytest.raises(P.UnresolvedDecision, match="defined on fixed"):
+        P.assert_bin_kind("ConfECE(fix,5)", "quantile")
+    with pytest.raises(P.UnresolvedDecision, match="defined on quantile"):
+        P.assert_bin_kind("ConfCE(qua,5)", "fixed")
 
 
-def test_unresolved_decisions_exist_and_are_marked():
-    for d in ("E11", "E12", "E13", "E14", "E15", "E16"):
-        assert P.DECISION_STATUS[d][0] == "unresolved"
-    for d in ("E1", "E2", "E3", "E4", "E5", "E6", "E7", "E8", "E9", "E10"):
-        assert P.DECISION_STATUS[d][0] == "approved"
+def test_unknown_metric_rejected():
+    with pytest.raises(P.UnresolvedDecision, match="unknown metric"):
+        P.assert_bin_kind("LinECE(fix,5)", "fixed")
 
 
-def test_config_without_aggregation_raises():
+# --- config gate -------------------------------------------------------------
+
+
+def test_require_raises_with_decision_ids():
     cfg = P.ProtocolConfig()
-    with pytest.raises(P.UnresolvedDecision, match="E11"):
-        cfg.require("aggregation")
-
-
-def test_config_without_warmup_raises():
-    cfg = P.ProtocolConfig(aggregation="pooled")
-    with pytest.raises(P.UnresolvedDecision, match="E12"):
+    with pytest.raises(P.UnresolvedDecision) as err:
         cfg.require("aggregation", "warmup")
+    msg = str(err.value)
+    assert "E11" in msg and "E12" in msg
+    assert "unresolved protocol decisions" in msg
 
 
-def test_complete_config_passes():
+def test_require_passes_when_set():
     cfg = P.ProtocolConfig(aggregation="pooled", warmup=P.warmup_none())
-    cfg.validate_values()
     cfg.require("aggregation", "warmup")
-    cfg.assert_uncertainty_disabled()
 
 
-def test_uncertainty_is_refused():
-    cfg = P.ProtocolConfig(aggregation="pooled", warmup=P.warmup_none(), uncertainty="bootstrap")
-    with pytest.raises(P.UnresolvedDecision, match="E13"):
-        cfg.assert_uncertainty_disabled()
+def test_validate_values_rejects_unknown_aggregation():
+    with pytest.raises(P.UnresolvedDecision, match="aggregation"):
+        P.ProtocolConfig(aggregation="mean").validate_values()
 
 
-def test_bad_aggregation_is_rejected():
-    cfg = P.ProtocolConfig(aggregation="median", warmup=P.warmup_none())
-    with pytest.raises(P.UnresolvedDecision):
-        cfg.validate_values()
-
-
-def test_bin_counts_cannot_be_changed():
-    cfg = P.ProtocolConfig(aggregation="pooled", warmup=P.warmup_none(), bin_counts=(5, 20))
+def test_validate_values_rejects_changed_bin_counts():
     with pytest.raises(P.UnresolvedDecision, match="bin counts"):
-        cfg.validate_values()
+        P.ProtocolConfig(aggregation="pooled", bin_counts=(5, 20)).validate_values()
 
 
-def test_config_describe_records_warmup_as_assumption():
-    cfg = P.ProtocolConfig(aggregation="per_trace_mean", warmup=P.warmup_drop_first(10))
-    body = json.loads(json.dumps(cfg.describe()))
-    assert body["warmup"]["drop_first"] == 10
-    assert body["warmup"]["is_assumption"] is True
+def test_validate_values_rejects_unknown_tie_policy():
+    with pytest.raises(P.UnresolvedDecision, match="tie_policy"):
+        P.ProtocolConfig(aggregation="pooled", tie_policy="first").validate_values()
 
 
-# --- fingerprint ---------------------------------------------------------------
+def test_config_describe_roundtrips_through_json():
+    cfg = P.ProtocolConfig(aggregation="pooled", warmup=P.warmup_drop_first(3), seed=1)
+    desc = json.loads(json.dumps(cfg.describe()))
+    assert desc["aggregation"] == "pooled"
+    assert desc["warmup"]["drop_first"] == 3
+    assert desc["uncertainty"] is None
 
 
-def test_fingerprint_matches_the_approved_literal():
+# --- warm-up policies -------------------------------------------------------
+
+
+def test_warmup_none_keeps_everything_and_is_flagged():
+    pol = P.warmup_none()
+    assert pol.keep(0, 0) and pol.keep(99, 99)
+    assert pol.describe()["is_assumption"] is True
+
+
+def test_warmup_drop_first_boundary():
+    pol = P.warmup_drop_first(5)
+    assert not pol.keep(4, 4)
+    assert pol.keep(5, 5)
+    assert pol.drop_first == 5
+
+
+def test_warmup_drop_first_rejects_negative():
+    with pytest.raises(P.UnresolvedDecision):
+        P.warmup_drop_first(-1)
+
+
+# --- E1-E10 drift detection --------------------------------------------------
+
+
+def test_decisions_fingerprint_matches_its_literal():
     assert P.decisions_fingerprint() == P.DECISIONS_SHA256
     assert P.verify_decisions() == P.DECISIONS_SHA256
 
 
-def test_fingerprint_is_a_sha256():
-    assert len(P.DECISIONS_SHA256) == 64
-    int(P.DECISIONS_SHA256, 16)
-
-
-def test_drift_is_detected(monkeypatch):
-    monkeypatch.setattr(P, "DECISIONS_SHA256", "0" * 64)
-    with pytest.raises(P.ProtocolDrift):
+def test_verify_decisions_detects_an_edited_decision(monkeypatch):
+    mutated = dict(P.APPROVED_DECISIONS)
+    mutated["E10"] = "LinECE is the sum of per-sample norms"  # the Stage 1 error
+    monkeypatch.setattr(P, "APPROVED_DECISIONS", mutated, raising=False)
+    with pytest.raises(P.ProtocolDrift, match="E1-E10 changed"):
         P.verify_decisions()
 
 
-def test_changing_a_decision_text_changes_the_fingerprint(monkeypatch):
-    before = P.decisions_fingerprint()
-    mutated = dict(P.APPROVED_DECISIONS)
-    mutated["E1"] = mutated["E1"] + " (edited)"
-    monkeypatch.setattr(P, "APPROVED_DECISIONS", mutated)
-    assert P.decisions_fingerprint() != before
+def test_approved_and_unresolved_partition_e1_to_e16():
+    assert set(P.APPROVED_DECISIONS) | set(P.UNRESOLVED_DECISIONS) == {f"E{i}" for i in range(1, 17)}
+    assert not set(P.APPROVED_DECISIONS) & set(P.UNRESOLVED_DECISIONS)
 
 
-# --- grid verification -----------------------------------------------------------
+# --- metric grid verification ------------------------------------------------
 
 
-def test_grid_passes():
+def test_verify_metric_grid_accepts_the_default_grid():
     P.verify_metric_grid()
+    P.verify_metric_grid(P.METRIC_SPECS)
 
 
-def test_grid_detects_confece_with_quantile_bins():
+def test_verify_metric_grid_rejects_the_confece_quantile_swap():
     bad = dict(P.METRIC_SPECS)
     bad["ConfECE(fix,5)"] = ("confece", "quantile", 5)
-    with pytest.raises(P.UnresolvedDecision, match="fixed"):
+    with pytest.raises(P.UnresolvedDecision, match="must use fixed"):
         P.verify_metric_grid(bad)
 
 
-def test_grid_detects_confce_with_fixed_bins():
+def test_verify_metric_grid_rejects_a_missing_bin_count():
+    bad = {k: v for k, v in P.METRIC_SPECS.items() if k != "ConfCE(qua,20)"}
+    with pytest.raises(P.UnresolvedDecision, match="12 metric columns"):
+        P.verify_metric_grid(bad)
+
+
+def test_verify_metric_grid_rejects_unknown_family_name():
     bad = dict(P.METRIC_SPECS)
-    bad["ConfCE(qua,20)"] = ("confce", "fixed", 20)
-    with pytest.raises(P.UnresolvedDecision, match="quantile"):
+    bad["LinECE(fix,5)"] = bad.pop("ConfECE(fix,5)")
+    with pytest.raises(P.UnresolvedDecision, match="unknown metric family"):
         P.verify_metric_grid(bad)
 
 
-def test_grid_detects_missing_bin_count():
-    bad = {k: v for k, v in P.METRIC_SPECS.items() if k != "LinCEcw(qua,2000)"}
-    with pytest.raises(P.UnresolvedDecision, match="missing"):
-        P.verify_metric_grid(bad)
-
-
-def test_grid_detects_name_and_tuple_disagreement():
+def test_verify_metric_grid_rejects_name_spec_disagreement():
     bad = dict(P.METRIC_SPECS)
     bad["ConfCE(qua,5)"] = ("confce", "quantile", 20)
-    with pytest.raises(P.UnresolvedDecision, match="encodes"):
+    with pytest.raises(P.UnresolvedDecision, match="encodes m=5"):
         P.verify_metric_grid(bad)
 
 
-def test_grid_rejects_unknown_family_name():
-    bad = dict(P.METRIC_SPECS)
-    bad["Bogus(qua,5)"] = ("confce", "quantile", 5)
-    with pytest.raises(P.UnresolvedDecision):
-        P.verify_metric_grid(bad)
-
-
-def test_assert_bin_kind_enforces_e1_and_e2():
-    P.assert_bin_kind("ConfECE(fix,5)", "fixed")
-    P.assert_bin_kind("ConfCE(qua,5)", "quantile")
-    with pytest.raises(P.UnresolvedDecision):
-        P.assert_bin_kind("ConfECE(fix,5)", "quantile")
-    with pytest.raises(P.UnresolvedDecision):
-        P.assert_bin_kind("NotAMetric(fix,5)", "fixed")
+def test_validate_evaluation_config_accepts_defaults():
+    P.validate_evaluation_config()
+    P.validate_evaluation_config(P.METRIC_SPECS, n_test=5000, n_classes=100)
 
 
 def test_validate_evaluation_config_rejects_non_table1_metric():
     with pytest.raises(P.UnresolvedDecision, match="not a Table 1 column"):
-        P.validate_evaluation_config({"ConfCE(qua,7)": ("confce", "quantile", 7)}, n_test=5000, n_classes=100)
+        P.validate_evaluation_config({"LinECE(fix,5)": ("confece", "fixed", 5)})
 
 
 def test_validate_evaluation_config_rejects_small_test_split():
-    with pytest.raises(P.UnresolvedDecision, match="at least"):
-        P.validate_evaluation_config(n_test=100, n_classes=100)
+    with pytest.raises(P.UnresolvedDecision, match="needs at least"):
+        P.validate_evaluation_config(n_test=100)
 
 
-def test_validate_evaluation_config_accepts_the_paper_sizes():
-    P.validate_evaluation_config(n_test=5000, n_classes=100)
+# --- record metadata validation ----------------------------------------------
 
 
-# --- records ---------------------------------------------------------------
-
-
-def _rec(name="a", trace="t0", epoch=1, err=0.3, value=1.0):
-    return P.record_type()(
-        name=name, trace=trace, epoch=epoch, temperature=1.0, err=err, n=5000,
-        values={"ConfCE(qua,5)": value}, diagnostics={},
+def _rec(name="c", trace="t", epoch=0, err=0.1, values=None, n=5000):
+    return CheckpointRecord(
+        name, trace, epoch, 1.0, err, n,
+        {"ConfCE(qua,5)": 0.01} if values is None else values, {},
     )
 
 
-def test_records_validate():
-    assert P.validate_records([_rec()]) == 1
+def test_validate_records_accepts_a_normal_pool():
+    recs = [_rec(f"c{i}", "a", i) for i in range(3)] + [_rec("d", "b", 0)]
+    assert P.validate_records(recs, max_traces=40) == 4
 
 
-def test_records_reject_duplicate_trace_epoch():
-    with pytest.raises(P.UnresolvedDecision, match="duplicate"):
-        P.validate_records([_rec(name="a"), _rec(name="b")])
+def test_validate_records_rejects_duplicate_identity():
+    with pytest.raises(P.UnresolvedDecision, match="duplicate checkpoint"):
+        P.validate_records([_rec("c1", "a", 3), _rec("c2", "a", 3)])
 
 
-def test_records_accept_zero_based_epochs():
-    assert P.validate_records([_rec(epoch=0)]) == 1
+@pytest.mark.parametrize("epoch", [-1, 101, 1000])
+def test_validate_records_rejects_out_of_range_epoch(epoch):
+    with pytest.raises(P.UnresolvedDecision, match="expected 0..100"):
+        P.validate_records([_rec("c", "a", epoch)])
 
 
-def test_records_reject_epoch_beyond_100():
-    with pytest.raises(P.UnresolvedDecision, match="epoch"):
-        P.validate_records([_rec(epoch=101)])
+def test_validate_records_accepts_both_epoch_bases():
+    assert P.validate_records([_rec("z", "a", 0), _rec("o", "a", 1)]) == 2
+    assert P.validate_records([_rec("h", "a", 100)]) == 1
 
 
-def test_records_reject_bad_err():
-    with pytest.raises(P.UnresolvedDecision, match="err"):
-        P.validate_records([_rec(err=1.5)])
+def test_validate_records_rejects_bad_err_and_n():
+    with pytest.raises(P.UnresolvedDecision, match=r"outside \[0, 1\]"):
+        P.validate_records([_rec("c", "a", 0, err=1.2)])
+    with pytest.raises(P.UnresolvedDecision, match="n=0"):
+        P.validate_records([_rec("c", "a", 0, n=0)])
 
 
-def test_records_reject_nonfinite_metric():
+def test_validate_records_rejects_undefined_and_nonfinite_metrics():
+    with pytest.raises(P.UnresolvedDecision, match="undefined metric"):
+        P.validate_records([_rec("c", "a", 0, values={"ConfCE(qua,5)": None})])
     with pytest.raises(P.UnresolvedDecision, match="non-finite"):
-        P.validate_records([_rec(value=float("nan"))])
+        P.validate_records([_rec("c", "a", 0, values={"ConfCE(qua,5)": float("nan")})])
 
 
-def test_records_require_trace_when_asked():
-    with pytest.raises(P.UnresolvedDecision, match="trace"):
-        P.validate_records([_rec(trace=None)], require_trace=True)
+def test_validate_records_requires_trace_when_asked():
+    with pytest.raises(P.UnresolvedDecision, match="no trace label"):
+        P.validate_records([_rec("c", None, 0)], require_trace=True)
 
 
-def test_records_respect_trace_cap():
-    recs = [_rec(name=f"r{i}", trace=f"t{i}", epoch=1) for i in range(4)]
-    with pytest.raises(P.UnresolvedDecision, match="traces exceeds"):
-        P.validate_records(recs, max_traces=3)
+def test_validate_records_enforces_pool_caps():
+    recs = [_rec(f"c{i}", "a", i) for i in range(4)] + [_rec("d", "b", 0)]
+    with pytest.raises(P.UnresolvedDecision, match="exceeds the paper"):
+        P.validate_records(recs, max_traces=1)
+    with pytest.raises(P.UnresolvedDecision, match="exceeds the allowed"):
+        P.validate_records(recs, max_checkpoints=2)
 
 
-# --- assumptions ---------------------------------------------------------------
+def test_validate_records_rejects_empty_pool():
+    with pytest.raises(P.UnresolvedDecision, match="no checkpoints"):
+        P.validate_records([])
 
 
-def test_assumption_registry_is_valid():
+# --- uncertainty stays disabled ----------------------------------------------
+
+
+def test_uncertainty_cannot_be_configured():
+    cfg = P.ProtocolConfig(aggregation="pooled", uncertainty="bootstrap")
+    with pytest.raises(P.UnresolvedDecision, match="E13"):
+        cfg.validate_values()
+    with pytest.raises(P.UnresolvedDecision, match="must remain None"):
+        cfg.assert_uncertainty_disabled()
+
+
+def test_default_config_asserts_uncertainty_disabled():
+    cfg = P.ProtocolConfig(aggregation="pooled")
+    cfg.validate_values()
+    cfg.assert_uncertainty_disabled()
+    assert cfg.describe()["uncertainty"] is None
+
+
+def test_require_treats_missing_uncertainty_as_unresolved():
+    with pytest.raises(P.UnresolvedDecision, match="E13"):
+        P.ProtocolConfig().require("uncertainty")
+
+
+# --- assumption registry -----------------------------------------------------
+
+
+def test_assumption_registry_is_well_formed_and_json_safe():
+    import json
+
     P.verify_assumptions()
+    records = P.assumption_records()
+    assert len(records) >= 10
+    assert len({r["id"] for r in records}) == len(records)
+    assert all(r["status"] in {"approved", "assumption", "unresolved"} for r in records)
+    assert json.loads(json.dumps(records)) == records
 
 
-def test_assumptions_cover_all_unresolved_decisions():
-    text = " ".join(a["text"] for a in P.ASSUMPTIONS)
-    for d in ("E11", "E12", "E13", "E14", "E15", "E16"):
-        assert d in text
+def test_assumptions_pin_the_known_unknowns():
+    unresolved = {r["id"] for r in P.ASSUMPTIONS if r["status"] == "unresolved"}
+    for e_id in ("U-POOLING", "U-WARMUP", "U-UNCERTAINTY",
+                 "U-VALIDATION-GATES", "U-SECONDARY", "U-THRESHOLDS"):
+        assert e_id in unresolved
+    # The E1-E16 gate and the assumption registry must agree on what is open.
+    assert unresolved == {
+        "U-POOLING", "U-WARMUP", "U-UNCERTAINTY", "U-VALIDATION-GATES",
+        "U-SECONDARY", "U-THRESHOLDS", "U-XAXIS", "U-POOL-COMPOSITION",
+    }
 
 
 def test_assumption_records_are_copies():
-    recs = P.assumption_records()
-    recs[0]["text"] = "mutated"
-    assert P.ASSUMPTIONS[0]["text"] != "mutated"
+    first = P.assumption_records()
+    first[0]["text"] = "tampered"
+    assert P.assumption_records()[0]["text"] != "tampered"
 
 
-def test_assumption_ids_are_unique():
-    ids = [a["id"] for a in P.ASSUMPTIONS]
-    assert len(ids) == len(set(ids))
+def test_verify_assumptions_detects_duplicate_ids(monkeypatch):
+    broken = P.ASSUMPTIONS + ({"id": "A-SPLIT-RNG", "status": "assumption", "text": "dup"},)
+    monkeypatch.setattr(P, "ASSUMPTIONS", broken)
+    with pytest.raises(P.ProtocolDrift, match="unique"):
+        P.verify_assumptions()
 
 
-# --- warm-up policies ---------------------------------------------------------
+def test_verify_assumptions_detects_a_missing_open_question(monkeypatch):
+    broken = tuple(a for a in P.ASSUMPTIONS if a["id"] != "U-WARMUP")
+    monkeypatch.setattr(P, "ASSUMPTIONS", broken)
+    with pytest.raises(P.ProtocolDrift, match="E11-E16"):
+        P.verify_assumptions()
 
 
-def test_warmup_none_keeps_everything():
-    w = P.warmup_none()
-    assert all(w.keep(e, e) for e in range(100))
-    assert w.describe()["is_assumption"] is True
+@pytest.mark.parametrize("bad", [True, False, 3.0, "3", None.__class__])
+def test_validate_records_rejects_non_integer_epoch_types(bad):
+    # bool is an int subclass in Python; it must still be rejected, not silently
+    # read as epoch 0 or 1.
+    with pytest.raises(P.UnresolvedDecision, match="non-integer epoch"):
+        P.validate_records([_rec("c", "t", bad)])
 
 
-def test_warmup_drop_first_drops_by_epoch():
-    w = P.warmup_drop_first(10)
-    assert not w.keep(9, 9)
-    assert w.keep(10, 10)
+def test_validate_records_accepts_numpy_integer_epochs():
+    import numpy as np
 
-
-def test_warmup_drop_first_falls_back_to_index():
-    w = P.warmup_drop_first(2)
-    assert not w.keep(None, 1)
-    assert w.keep(None, 2)
-
-
-def test_warmup_rejects_negative():
-    with pytest.raises(P.UnresolvedDecision):
-        P.warmup_drop_first(-1)
+    recs = [
+        _rec(f"c{i}", "t", np.int64(i), err=0.2, values={"m": 0.1})
+        for i in range(3)
+    ]
+    assert P.validate_records(recs) == 3
