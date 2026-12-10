@@ -64,8 +64,15 @@ PAPER = {
     "epochs": 100,
     "bin_counts": (5, 20, 2000),
     "architectures": (
-        "mobilenetv3_small_050", "mobilenetv3_small_075", "mobilenetv3_small_100",
-        "resnet10t", "resnet18", "resnet34", "resnet50", "resnet101", "resnet152",
+        "mobilenetv3_small_050",
+        "mobilenetv3_small_075",
+        "mobilenetv3_small_100",
+        "resnet10t",
+        "resnet18",
+        "resnet34",
+        "resnet50",
+        "resnet101",
+        "resnet152",
     ),
     "within_model": "mobilenetv3_small_100",
 }
@@ -89,21 +96,36 @@ METRIC_SPECS: dict[str, tuple[str, str, int]] = {
 #: Within-model Spearman values transcribed from Table 1 (p22).
 #: key = (row variable, column variable); value = (rho, +/- as printed).
 #: The +/- is the paper's, not ours: no interval is computed in Stage 5.
-#: This is a 13-row subset of the paper's 24 rows; missing rows are not
-#: invented or silently padded.
+#: All 24 rows printed in Table 1 are present, in the paper's family order.
+#: Nothing is inferred or silently padded.
 TABLE1_WITHIN: dict[tuple[str, str], tuple[float, float]] = {
-    ("err", "LinCEcw(qua,5)"): (0.884, 0.007),
+    # ConfECE: fixed bins
+    ("err", "ConfECE(fix,2000)"): (0.972, 0.002),
+    ("err", "ConfECE(fix,20)"): (-0.009, 0.033),
     ("err", "ConfECE(fix,5)"): (-0.277, 0.030),
-    ("err", "ConfCE(qua,5)"): (-0.121, 0.032),
-    ("err", "ConfCEcorr(qua,5)"): (0.272, 0.031),
-    ("LinCEcw(qua,2000)", "LinCEcw(qua,5)"): (0.895, 0.007),
-    ("ConfECE(fix,2000)", "ConfECE(fix,5)"): (-0.285, 0.030),
-    ("err", "LinCEcw(qua,2000)"): (0.994, 0.000),
     ("ConfECE(fix,2000)", "ConfECE(fix,20)"): (-0.006, 0.033),
-    ("err", "ConfCEcorr(qua,2000)"): (0.998, 0.000),
+    ("ConfECE(fix,2000)", "ConfECE(fix,5)"): (-0.285, 0.030),
     ("ConfECE(fix,20)", "ConfECE(fix,5)"): (0.660, 0.019),
+    # ConfCE: quantile bins
     ("err", "ConfCE(qua,2000)"): (0.966, 0.002),
     ("err", "ConfCE(qua,20)"): (0.045, 0.033),
+    ("err", "ConfCE(qua,5)"): (-0.121, 0.032),
+    ("ConfCE(qua,2000)", "ConfCE(qua,20)"): (0.070, 0.033),
+    ("ConfCE(qua,2000)", "ConfCE(qua,5)"): (-0.115, 0.032),
+    ("ConfCE(qua,20)", "ConfCE(qua,5)"): (0.652, 0.019),
+    # ConfCE corrected: quantile bins
+    ("err", "ConfCEcorr(qua,2000)"): (0.998, 0.000),
+    ("err", "ConfCEcorr(qua,20)"): (0.691, 0.017),
+    ("err", "ConfCEcorr(qua,5)"): (0.272, 0.031),
+    ("ConfCEcorr(qua,2000)", "ConfCEcorr(qua,20)"): (0.695, 0.017),
+    ("ConfCEcorr(qua,2000)", "ConfCEcorr(qua,5)"): (0.272, 0.031),
+    ("ConfCEcorr(qua,20)", "ConfCEcorr(qua,5)"): (0.642, 0.020),
+    # LinCE classwise: quantile bins
+    ("err", "LinCEcw(qua,2000)"): (0.994, 0.000),
+    ("err", "LinCEcw(qua,20)"): (0.887, 0.007),
+    ("err", "LinCEcw(qua,5)"): (0.884, 0.007),
+    ("LinCEcw(qua,2000)", "LinCEcw(qua,20)"): (0.899, 0.006),
+    ("LinCEcw(qua,2000)", "LinCEcw(qua,5)"): (0.895, 0.007),
     ("LinCEcw(qua,20)", "LinCEcw(qua,5)"): (0.997, 0.000),
 }
 
@@ -212,8 +234,11 @@ class ProtocolConfig:
                 missing.append(name)
         if missing:
             ids = {
-                "aggregation": "E11", "warmup": "E12", "uncertainty": "E13",
-                "bin_counts": "E1-E10", "tie_policy": "E4",
+                "aggregation": "E11",
+                "warmup": "E12",
+                "uncertainty": "E13",
+                "bin_counts": "E1-E10",
+                "tie_policy": "E4",
             }
             raise UnresolvedDecision(
                 "unresolved protocol decisions: "
@@ -344,9 +369,13 @@ def _is_integer_epoch(value) -> bool:
     return hasattr(value, "item") and int(value) == value
 
 
-def validate_records(records, *, max_traces: int | None = None,
-                     max_checkpoints: int | None = None,
-                     require_trace: bool = False) -> int:
+def validate_records(
+    records,
+    *,
+    max_traces: int | None = None,
+    max_checkpoints: int | None = None,
+    require_trace: bool = False,
+) -> int:
     records = list(records)
     if not records:
         raise UnresolvedDecision("no checkpoints to validate")
@@ -391,7 +420,9 @@ def validate_records(records, *, max_traces: int | None = None,
                 )
 
     if max_checkpoints is not None and len(records) > int(max_checkpoints):
-        raise UnresolvedDecision(f"pool of {len(records)} exceeds the allowed {max_checkpoints}")
+        raise UnresolvedDecision(
+            f"pool of {len(records)} exceeds the allowed {max_checkpoints}"
+        )
     if max_traces is not None:
         traces = {r.trace for r in records}
         if len(traces) > int(max_traces):
@@ -402,26 +433,76 @@ def validate_records(records, *, max_traces: int | None = None,
 
 
 ASSUMPTIONS: tuple[dict, ...] = (
-    {"id": "A-SPLIT-RNG", "status": "assumption",
-     "text": "seed 42 with numpy PCG64 and a single permutation; the paper names no RNG"},
-    {"id": "A-SUBSET-RNG", "status": "assumption",
-     "text": "subset draws use numpy PCG64 seeded per fraction; the paper names no procedure"},
-    {"id": "A-EPOCH-BASE", "status": "assumption",
-     "text": "checkpoint epoch numbers are taken as stored and never re-based"},
-    {"id": "A-FIXED-BINS", "status": "assumption",
-     "text": "Table 1's fixed bins are the equal-width right-closed option offered on p5"},
-    {"id": "A-XAXIS", "status": "assumption",
-     "text": "figure x-axes are the test-split empirical loss of the same predictor (C5)"},
-    {"id": "E1-E10", "status": "approved", "text": "metric definitions approved at Stage 2 review"},
-    {"id": "U-POOLING", "status": "unresolved", "text": "pooled vs per-trace Spearman (E11)"},
-    {"id": "U-WARMUP", "status": "unresolved", "text": "warm-up filter rule and its split (E12)"},
-    {"id": "U-UNCERTAINTY", "status": "unresolved", "text": "the +/- procedure is not described (E13)"},
-    {"id": "U-VALIDATION-GATES", "status": "unresolved", "text": "gates on real data (E14)"},
-    {"id": "U-SECONDARY", "status": "unresolved", "text": "controlled secondary analyses (E15)"},
-    {"id": "U-THRESHOLDS", "status": "unresolved", "text": "success/falsification thresholds (E16)"},
-    {"id": "U-XAXIS", "status": "unresolved", "text": "figure x-axis definition (Stage 2, D7)"},
-    {"id": "U-POOL-COMPOSITION", "status": "unresolved",
-     "text": "checkpoint density and identical pool across rows (Stage 2, D4)"},
+    {
+        "id": "A-SPLIT-RNG",
+        "status": "assumption",
+        "text": "seed 42 with numpy PCG64 and a single permutation; the paper names no RNG",
+    },
+    {
+        "id": "A-SUBSET-RNG",
+        "status": "assumption",
+        "text": "subset draws use numpy PCG64 seeded per fraction; the paper names no procedure",
+    },
+    {
+        "id": "A-EPOCH-BASE",
+        "status": "assumption",
+        "text": "checkpoint epoch numbers are taken as stored and never re-based",
+    },
+    {
+        "id": "A-FIXED-BINS",
+        "status": "assumption",
+        "text": "Table 1's fixed bins are the equal-width right-closed option offered on p5",
+    },
+    {
+        "id": "A-XAXIS",
+        "status": "assumption",
+        "text": "figure x-axes are the test-split empirical loss of the same predictor (C5)",
+    },
+    {
+        "id": "E1-E10",
+        "status": "approved",
+        "text": "metric definitions approved at Stage 2 review",
+    },
+    {
+        "id": "U-POOLING",
+        "status": "unresolved",
+        "text": "pooled vs per-trace Spearman (E11)",
+    },
+    {
+        "id": "U-WARMUP",
+        "status": "unresolved",
+        "text": "warm-up filter rule and its split (E12)",
+    },
+    {
+        "id": "U-UNCERTAINTY",
+        "status": "unresolved",
+        "text": "the +/- procedure is not described (E13)",
+    },
+    {
+        "id": "U-VALIDATION-GATES",
+        "status": "unresolved",
+        "text": "gates on real data (E14)",
+    },
+    {
+        "id": "U-SECONDARY",
+        "status": "unresolved",
+        "text": "controlled secondary analyses (E15)",
+    },
+    {
+        "id": "U-THRESHOLDS",
+        "status": "unresolved",
+        "text": "success/falsification thresholds (E16)",
+    },
+    {
+        "id": "U-XAXIS",
+        "status": "unresolved",
+        "text": "figure x-axis definition (Stage 2, D7)",
+    },
+    {
+        "id": "U-POOL-COMPOSITION",
+        "status": "unresolved",
+        "text": "checkpoint density and identical pool across rows (Stage 2, D4)",
+    },
 )
 
 
