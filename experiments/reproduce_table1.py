@@ -102,7 +102,11 @@ def run(logits_dir, out_dir, *, aggregation, warmup, expect_classes, expect_val,
     """Full pipeline. Returns the manifest written to `out_dir`."""
     logits_dir, out_dir = Path(logits_dir), Path(out_dir)
 
-    protocol.validate_evaluation_config(n_test=expect_test, n_classes=expect_classes)
+    protocol.validate_evaluation_config(
+        n_test=expect_test,
+        n_classes=expect_classes,
+        enforce_paper_classes=not synthetic,
+    )
     protocol.verify_decisions()
     protocol.verify_assumptions()
 
