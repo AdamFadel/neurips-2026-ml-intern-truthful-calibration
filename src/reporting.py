@@ -1,12 +1,24 @@
 """Deterministic, machine-readable run outputs.
 
-Three artefacts per run: metrics.csv (one row per checkpoint), correlations.csv
-(one row per Table 1 pair) and manifest.json (protocol, decisions, hashes).
+Writes three files per run:
 
-Two rules are enforced rather than documented:
-  * a missing value is an empty cell, never 0 and never NaN;
-  * the paper's printed rho and the reproduced rho live in separate columns,
-    so a reader can never mistake one for the other.
+    metrics.csv        one row per checkpoint: err plus every Table 1 metric
+    correlations.csv   one row per Table 1 pair: reproduced rho, the paper's
+                       rho and +/- in separate columns, and the signed delta
+    manifest.json      protocol metadata, assumptions, input hashes, decisions
+
+Guarantees
+----------
+* Byte-reproducible: sorted keys, fixed float text, no timestamps.
+* All twelve Table 1 metric columns are always present, even when a record
+  lacks them (the cell is left empty rather than 0 or NaN).
+* Paper values and reproduced values never share a column. Paper cells are
+  printed at the precision the paper used; reproduced cells use 17 significant
+  digits. Printing a transcribed 0.9 as 0.90000000000000002 would imply
+  precision the paper never reported.
+* No uncertainty column is written. Stage 2 left the paper's +/- procedure
+  unresolved (E13), so the manifest records `contains_uncertainty: false` and
+  the only +/- in the output is the paper's own, under `paper_pm`.
 """
 
 from __future__ import annotations
@@ -16,126 +28,198 @@ import hashlib
 import json
 from pathlib import Path
 
-from . import protocol as P
+import numpy as np
 
+from .evaluation import DEFAULT_SPECS
 
 __all__ = [
     "ReportingError",
-    "write_run",
+    "SCHEMA_VERSION",
+    "TABLE1_METRIC_COLUMNS",
+    "NUMERIC_FORMAT",
     "canonical_json",
     "format_float",
     "format_paper_float",
-    "TABLE1_METRIC_COLUMNS",
-    "NUMERIC_FORMAT",
-    "SCHEMA_VERSION",
+    "write_metrics_csv",
+    "write_correlations_csv",
+    "write_run",
 ]
 
-SCHEMA_VERSION = "stage5-table1-v1"
-NUMERIC_FORMAT = "repr(float64) via repr(); 17 significant digits; no rounding"
-TABLE1_METRIC_COLUMNS: tuple[str, ...] = tuple(P.METRIC_SPECS)
-_PAPER_PAIRS = tuple(P.TABLE1_PAIRS)
+SCHEMA_VERSION = "stage5.v1"
+
+#: The twelve Table 1 metric columns (p22), taken from the evaluation grid so the
+#: two cannot drift apart.
+TABLE1_METRIC_COLUMNS: tuple[str, ...] = tuple(sorted(DEFAULT_SPECS))
+
+#: Recorded in every manifest so a reader can see how numbers were printed.
+NUMERIC_FORMAT: dict[str, str] = {
+    "computed": ".17g",
+    "paper": "shortest round-trip repr",
+}
+
+_BASE_COLUMNS = ("name", "trace", "epoch", "temperature", "err", "n")
 
 
 class ReportingError(ValueError):
-    """Raised when a value cannot be written without misrepresenting it."""
+    """Raised when a value cannot be serialised without loss of meaning."""
 
 
-def format_float(value: float) -> str:
-    v = float(value)
-    if not (v == v and abs(v) != float("inf")):
-        raise ReportingError(f"non-finite value cannot be reported: {value!r}")
+def format_float(x) -> str:
+    """Full-precision text for a computed value; non-finite values are rejected."""
+    v = float(x)
+    if not np.isfinite(v):
+        raise ReportingError(f"refusing to serialise non-finite value {v!r}")
+    return format(v, ".17g")
+
+
+def format_paper_float(x) -> str:
+    """Shortest round-trip text for a transcribed paper value (0.9 -> "0.9")."""
+    v = float(x)
+    if not np.isfinite(v):
+        raise ReportingError(f"refusing to serialise non-finite paper value {v!r}")
     return repr(v)
-
-
-def format_paper_float(value: float) -> str:
-    """The paper prints three decimals; the reference column keeps exactly that."""
-    return repr(float(value))
 
 
 def canonical_json(obj) -> str:
     return json.dumps(obj, sort_keys=True, indent=2, allow_nan=False) + "\n"
 
 
-def _write_csv(path: Path, header: list[str], rows: list[list[str]]) -> None:
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _metric_columns(records, metric_columns) -> list[str]:
+    observed = {k for r in records for k in r.values}
+    if metric_columns is None:
+        wanted = set(TABLE1_METRIC_COLUMNS)
+    else:
+        wanted = set(metric_columns)
+    return sorted(wanted | observed)
+
+
+def write_metrics_csv(path, records, *, metric_columns=None) -> None:
+    """One row per checkpoint. Missing metrics are empty cells, never zeros."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    recs = list(records)
+    columns = _metric_columns(recs, metric_columns)
+    header = list(_BASE_COLUMNS) + columns
+
     with open(path, "w", newline="") as fh:
         w = csv.writer(fh, lineterminator="\n")
         w.writerow(header)
-        w.writerows(rows)
+        for r in recs:
+            row = [
+                r.name,
+                "" if r.trace is None else r.trace,
+                "" if r.epoch is None else str(r.epoch),
+                "" if r.temperature is None else format_float(r.temperature),
+                format_float(r.err),
+                str(r.n),
+            ]
+            for key in columns:
+                row.append(format_float(r.values[key]) if key in r.values else "")
+            w.writerow(row)
+
+
+def write_correlations_csv(path, rows, reference=None) -> None:
+    """Reproduced and paper values in separate columns, plus the signed delta.
+
+    `reference` maps pair -> (rho, pm) exactly as printed in Table 1. A missing
+    pair leaves the paper columns empty; nothing is imputed.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    reference = {} if reference is None else dict(reference)
+    header = [
+        "a",
+        "b",
+        "aggregation",
+        "rho",
+        "n",
+        "units",
+        "paper_rho",
+        "paper_pm",
+        "delta_rho",
+        "notes",
+    ]
+    with open(path, "w", newline="") as fh:
+        w = csv.writer(fh, lineterminator="\n")
+        w.writerow(header)
+        for row in rows:
+            pair = tuple(row.pair)
+            ref = reference.get(pair)
+            paper_rho = "" if ref is None else format_paper_float(ref[0])
+            paper_pm = "" if ref is None else format_paper_float(ref[1])
+            delta = "" if ref is None else format_float(row.rho - float(ref[0]))
+            w.writerow(
+                [
+                    row.pair[0],
+                    row.pair[1],
+                    row.aggregation,
+                    format_float(row.rho),
+                    str(row.n),
+                    str(row.units),
+                    paper_rho,
+                    paper_pm,
+                    delta,
+                    "; ".join(row.notes),
+                ]
+            )
 
 
 def write_run(
-    out_dir,
+    outdir,
     *,
     records,
     correlations,
-    manifest: dict,
-    reference: dict | None = None,
-    protocol: dict | None = None,
+    manifest,
+    reference=None,
+    metric_columns=None,
+    protocol=None,
     assumptions=None,
 ) -> dict:
-    out = Path(out_dir)
+    """Write metrics.csv, correlations.csv and manifest.json; return paths + hash.
+
+    `protocol` and `assumptions`, when given, are embedded in the manifest under
+    their own keys so protocol metadata is never mixed with measured values.
+    """
+    out = Path(outdir)
     out.mkdir(parents=True, exist_ok=True)
-    reference = {} if reference is None else dict(reference)
+    records = list(records)
+    correlations = list(correlations)
 
-    extra_cols = sorted({k for r in records for k in r.values if k not in TABLE1_METRIC_COLUMNS})
-    header = ["name", "trace", "epoch", "temperature", "err", "n"] + sorted(
-        set(TABLE1_METRIC_COLUMNS) | set(extra_cols)
-    )
-    rows = []
-    for r in records:
-        row = [r.name, r.trace or "", "" if r.epoch is None else str(r.epoch)]
-        row.append("" if r.temperature is None else format_float(r.temperature))
-        row += [format_float(r.err), str(r.n)]
-        for col in header[6:]:
-            row.append(format_float(r.values[col]) if col in r.values else "")
-        rows.append(row)
-    _write_csv(out / "metrics.csv", header, rows)
+    metrics_path = out / "metrics.csv"
+    corr_path = out / "correlations.csv"
+    manifest_path = out / "manifest.json"
 
-    corr_header = [
-        "a", "b", "aggregation", "rho", "n", "units",
-        "min", "max", "paper_rho", "paper_pm", "delta_rho",
-    ]
-    corr_rows = []
-    for c in correlations:
-        key = (c.pair[0], c.pair[1])
-        paper = reference.get(key, reference.get((c.pair[1], c.pair[0])))
-        paper_rho = "" if paper is None else format_paper_float(paper[0])
-        paper_pm = "" if paper is None else format_paper_float(paper[1])
-        delta = "" if paper is None else format_float(c.rho - float(paper[0]))
-        corr_rows.append(
-            [
-                c.pair[0], c.pair[1], c.aggregation, format_float(c.rho), str(c.n),
-                str(c.units), format_float(c.min_value), format_float(c.max_value),
-                paper_rho, paper_pm, delta,
-            ]
-        )
-    _write_csv(out / "correlations.csv", corr_header, corr_rows)
+    write_metrics_csv(metrics_path, records, metric_columns=metric_columns)
+    write_correlations_csv(corr_path, correlations, reference=reference)
 
     body = dict(manifest)
-    body.update(
-        {
-            "schema_version": SCHEMA_VERSION,
-            "numeric_format": NUMERIC_FORMAT,
-            "n_checkpoints": len(records),
-            "n_correlations": len(correlations),
-            "contains_uncertainty": False,
-            "uncertainty": None,
-            "metric_columns": sorted(set(TABLE1_METRIC_COLUMNS) | set(extra_cols)),
-            "protocol_metadata": {} if protocol is None else protocol,
-            "assumptions": [] if assumptions is None else list(assumptions),
-            "reference_pairs": len(reference),
-        }
+    body["schema_version"] = SCHEMA_VERSION
+    body["contains_uncertainty"] = False
+    body["numeric_format"] = dict(NUMERIC_FORMAT)
+    body["metric_columns"] = _metric_columns(records, metric_columns)
+    body["n_checkpoints"] = len(records)
+    body["n_correlations"] = len(correlations)
+    if protocol is not None:
+        body["protocol_metadata"] = protocol
+    if assumptions is not None:
+        body["assumptions"] = assumptions
+
+    text = canonical_json(body)
+    manifest_path.write_text(text)
+
+    content_hash = _sha256_text(
+        _sha256_text(metrics_path.read_text())
+        + _sha256_text(corr_path.read_text())
+        + _sha256_text(text)
     )
-    (out / "manifest.json").write_text(canonical_json(body))
 
-    h = hashlib.sha256()
-    for name in ("metrics.csv", "correlations.csv", "manifest.json"):
-        h.update((out / name).read_bytes())
-    content_sha = h.hexdigest()
-    (out / "content.sha256").write_text(content_sha + "\n")
-
-    per_file = {name: hashlib.sha256((out / name).read_bytes()).hexdigest()
-                for name in ("metrics.csv", "correlations.csv", "manifest.json")}
-    per_file["content_sha256"] = content_sha
-    per_file["files"] = {k: v for k, v in per_file.items() if k.endswith(".csv") or k.endswith(".json")}
-    return per_file
+    return {
+        "metrics": str(metrics_path),
+        "correlations": str(corr_path),
+        "manifest": str(manifest_path),
+        "content_sha256": content_hash,
+    }
