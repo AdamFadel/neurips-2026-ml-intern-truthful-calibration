@@ -91,12 +91,19 @@ def _synthetic_checkpoints(directory: Path, n_traces: int = 3, epochs: int = 4, 
             scale = 1.0 + 0.5 * e + 0.2 * t
             val_z = rng.standard_normal((n_val, k)).astype(np.float32) * scale
 
-            # Fixture-only invariant: argmax/error must vary within every trace,
-            # otherwise per-trace rank correlation is undefined. Temperature
-            # scaling cannot alter argmax, so the variation has to be in the
-            # synthetic test logits themselves. A fixed 64-item block is made
-            # correct, then 1..4 of its items are made wrong at epochs 0..3;
-            # err therefore differs by 1/2000 in every trace.
+            # Fixture-only invariant 1: keep temperature finite. Random
+            # validation logits can put the beta=0 gradient at or above zero
+            # for a trace; fit_temperature then returns the documented
+            # uniform-limit (temperature=None), which makes every test metric
+            # epoch-independent. A boost on the true class keeps g0 < 0.
+            val_z[np.arange(n_val), val_y] += 2.0
+
+            # Fixture-only invariant 2: argmax/error must vary within every
+            # trace, otherwise per-trace rank correlation is undefined.
+            # Temperature scaling cannot alter argmax, so the variation has
+            # to be in the synthetic test logits themselves. A fixed 64-item
+            # block is made correct, then 1..4 of its items are made wrong at
+            # epochs 0..3; err therefore differs by 1/2000 in every trace.
             test_z = test_base.copy()
             block = min(64, n_test)
             test_z[:block, :] = -10.0
