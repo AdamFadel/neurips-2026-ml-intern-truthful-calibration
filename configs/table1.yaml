@@ -1,0 +1,83 @@
+schema_version: 1
+source: "arXiv:2510.06388v2, Table 1, p.22, within-model column"
+pool: within_model_mobilenetv3_small_100
+uncertainty: not_implemented   # E13 unapproved
+rows:
+  - id: ce__lincecw_qua_5
+    x: err
+    y: lincecw_qua_5
+    paper_rho: 0.884
+    paper_pm: 0.007
+    target: true
+  - id: ce__confece_fix_5
+    x: err
+    y: confece_fix_5
+    paper_rho: -0.277
+    paper_pm: 0.030
+    target: true
+  - id: ce__confce_qua_5
+    x: err
+    y: confce_qua_5
+    paper_rho: -0.121
+    paper_pm: 0.032
+    target: true
+  - id: lincecw_qua_2000__lincecw_qua_5
+    x: lincecw_qua_2000
+    y: lincecw_qua_5
+    paper_rho: 0.895
+    paper_pm: 0.007
+    target: true
+  - id: confece_fix_2000__confece_fix_5
+    x: confece_fix_2000
+    y: confece_fix_5
+    paper_rho: -0.285
+    paper_pm: 0.030
+    target: true
+  - id: ce__lincecw_qua_2000
+    x: err
+    y: lincecw_qua_2000
+    paper_rho: 0.994
+    paper_pm: 0.000
+    target: false
+  - id: ce__lincecw_qua_20
+    x: err
+    y: lincecw_qua_20
+    paper_rho: 0.887
+    paper_pm: 0.007
+    target: false
+  - id: ce__confece_fix_2000
+    x: err
+    y: confece_fix_2000
+    paper_rho: 0.972
+    paper_pm: 0.002
+    target: false
+  - id: ce__confece_fix_20
+    x: err
+    y: confece_fix_20
+    paper_rho: -0.009
+    paper_pm: 0.033
+    target: false
+  - id: ce__confce_qua_2000
+    x: err
+    y: confce_qua_2000
+    paper_rho: 0.966
+    paper_pm: 0.002
+    target: false
+  - id: ce__confce_qua_20
+    x: err
+    y: confce_qua_20
+    paper_rho: 0.045
+    paper_pm: 0.033
+    target: false
+  - id: lincecw_qua_20__lincecw_qua_5
+    x: lincecw_qua_20
+    y: lincecw_qua_5
+    paper_rho: 0.997
+    paper_pm: 0.000
+    target: false
+  - id: ce__confcecorr_qua_5
+    x: err
+    y: confcecorr_qua_5
+    paper_rho: 0.272
+    paper_pm: 0.031
+    target: false

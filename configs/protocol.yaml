@@ -1,0 +1,71 @@
+schema_version: 1
+paper: arXiv:2510.06388v2
+decisions_approved_on: 2026-12-10
+decisions:
+  E1:
+    metric: confece
+    bins: fixed
+    formula: "(1/n) * sum_B abs(sum_{i in B}(c_i - z_i))"
+    status: inferred
+  E2:
+    metric: confce
+    bins: quantile
+    formula: "(1/n^2) * sum_B (sum_{i in B}(c_i - z_i))^2"
+    status: inferred
+  E3:
+    fixed_bins:
+      convention: right_closed_zero_in_first
+      edges: "arange(1, m+1) / m, float64"
+      dtype: float64
+      clip: true
+      c_equals_one: last_bin
+    status: assumed
+  E4:
+    quantile_ties:
+      policy: seeded_uniform
+      sensitivity_policy: stable_index
+      seed: 0
+    status: assumed
+  E5:
+    quantile_index:
+      rank_base: 1
+      formula: "(i*m - 1) // n"
+      equivalent: "ceil(i*m/n) - 1"
+    status: paper
+  E6:
+    argmax:
+      ties: lowest_index
+      single_source_array: true
+    status: assumed
+  E7:
+    precision:
+      logits: float32_or_better
+      compute: float64
+      amp_at_eval: off
+    status: assumed
+  E8:
+    empty_bins: contribute_zero
+    status: proof
+  E9:
+    temperature:
+      parameter: beta_equals_inverse_T
+      optimizer: L-BFGS-B
+      cross_check: brent_bounded
+      gtol: 1.0e-8
+      bounds_T: [0.001, 1000.0]
+      init_T: 1.0
+      report_log_T: true
+    status: paper_objective_assumed_settings
+  E10:
+    linece: norm_of_per_bin_sum
+    status: paper
+uncertainty:
+  status: not_implemented
+  reason: E13 not approved
+warmup:
+  default: none
+  sensitivity_arms: [drop_first_k, err_threshold]
+pooling:
+  primary: pooled
+  secondary: per_trace_mean
+  asserted: false
