@@ -7,7 +7,6 @@ import pytest
 from src import protocol as P
 from src.evaluation import CheckpointRecord
 
-
 # --- constants --------------------------------------------------------------
 
 
@@ -32,12 +31,14 @@ def test_metric_specs_are_table1_columns():
         assert P.METRIC_SPECS[name][2] in (5, 20, 2000)
 
 
-def test_reference_table_has_thirteen_rows():
-    assert len(P.TABLE1_WITHIN) == 13
-    assert len(P.TABLE1_PAIRS) == 13
+def test_reference_table_has_twenty_four_rows():
+    assert len(P.TABLE1_WITHIN) == 24
+    assert len(P.TABLE1_PAIRS) == 24
     for (rho, pm) in P.TABLE1_WITHIN.values():
         assert -1.0 <= rho <= 1.0 and pm >= 0.0
     assert P.TABLE1_WITHIN[("err", "LinCEcw(qua,5)")] == (0.884, 0.007)
+    assert P.TABLE1_WITHIN[("ConfECE(fix,2000)", "ConfECE(fix,20)")] == (-0.006, 0.033)
+    assert P.TABLE1_WITHIN[("err", "ConfCEcorr(qua,2000)")] == (0.998, 0.000)
 
 
 def test_decision_status_covers_e1_to_e16():
@@ -143,7 +144,9 @@ def test_verify_decisions_detects_an_edited_decision(monkeypatch):
 
 
 def test_approved_and_unresolved_partition_e1_to_e16():
-    assert set(P.APPROVED_DECISIONS) | set(P.UNRESOLVED_DECISIONS) == {f"E{i}" for i in range(1, 17)}
+    assert set(P.APPROVED_DECISIONS) | set(P.UNRESOLVED_DECISIONS) == {
+        f"E{i}" for i in range(1, 17)
+    }
     assert not set(P.APPROVED_DECISIONS) & set(P.UNRESOLVED_DECISIONS)
 
 
@@ -202,8 +205,14 @@ def test_validate_evaluation_config_rejects_small_test_split():
 
 def _rec(name="c", trace="t", epoch=0, err=0.1, values=None, n=5000):
     return CheckpointRecord(
-        name, trace, epoch, 1.0, err, n,
-        {"ConfCE(qua,5)": 0.01} if values is None else values, {},
+        name,
+        trace,
+        epoch,
+        1.0,
+        err,
+        n,
+        {"ConfCE(qua,5)": 0.01} if values is None else values,
+        {},
     )
 
 
@@ -287,8 +296,6 @@ def test_require_treats_missing_uncertainty_as_unresolved():
 
 
 def test_assumption_registry_is_well_formed_and_json_safe():
-    import json
-
     P.verify_assumptions()
     records = P.assumption_records()
     assert len(records) >= 10
@@ -299,13 +306,25 @@ def test_assumption_registry_is_well_formed_and_json_safe():
 
 def test_assumptions_pin_the_known_unknowns():
     unresolved = {r["id"] for r in P.ASSUMPTIONS if r["status"] == "unresolved"}
-    for e_id in ("U-POOLING", "U-WARMUP", "U-UNCERTAINTY",
-                 "U-VALIDATION-GATES", "U-SECONDARY", "U-THRESHOLDS"):
+    for e_id in (
+        "U-POOLING",
+        "U-WARMUP",
+        "U-UNCERTAINTY",
+        "U-VALIDATION-GATES",
+        "U-SECONDARY",
+        "U-THRESHOLDS",
+    ):
         assert e_id in unresolved
     # The E1-E16 gate and the assumption registry must agree on what is open.
     assert unresolved == {
-        "U-POOLING", "U-WARMUP", "U-UNCERTAINTY", "U-VALIDATION-GATES",
-        "U-SECONDARY", "U-THRESHOLDS", "U-XAXIS", "U-POOL-COMPOSITION",
+        "U-POOLING",
+        "U-WARMUP",
+        "U-UNCERTAINTY",
+        "U-VALIDATION-GATES",
+        "U-SECONDARY",
+        "U-THRESHOLDS",
+        "U-XAXIS",
+        "U-POOL-COMPOSITION",
     }
 
 
@@ -316,7 +335,9 @@ def test_assumption_records_are_copies():
 
 
 def test_verify_assumptions_detects_duplicate_ids(monkeypatch):
-    broken = P.ASSUMPTIONS + ({"id": "A-SPLIT-RNG", "status": "assumption", "text": "dup"},)
+    broken = P.ASSUMPTIONS + (
+        {"id": "A-SPLIT-RNG", "status": "assumption", "text": "dup"},
+    )
     monkeypatch.setattr(P, "ASSUMPTIONS", broken)
     with pytest.raises(P.ProtocolDrift, match="unique"):
         P.verify_assumptions()
