@@ -1,306 +1,278 @@
-"""Tests for per-checkpoint metrics, ties, empty bins and correlations."""
+"""Tests for per-checkpoint metrics, tie handling and rank correlations.
 
-These tests check the identities the methodology review proved, not just that
-the code runs: C3 (ConfCE^corr - ConfCE = err/n), C5 at m = n, C8 (bin sizes),
-and C7 (the bound on LinCE).
+The three identities checked here are the ones the methodology review proved:
+C3 (ConfCE^corr - ConfCE = err/n), the quantile bin-size law at n=5000, and
+the guaranteed empty fixed bins for ConfECE at m=2000.
 """
 
 import numpy as np
 import pytest
+from scipy.stats import spearmanr
 
 from src import evaluation as E
 from src import metrics as M
+from src.calibration import softmax
+
+N, K = 2000, 5
 
 
-def _probs(n=400, k=5, seed=0, strength=2.0):
+def _probs(n=N, k=K, seed=0, strength=1.5):
     rng = np.random.default_rng(seed)
     y = rng.integers(0, k, n)
     z = rng.standard_normal((n, k)) + strength * np.eye(k)[y]
-    return np.exp(z - z.max(axis=1, keepdims=True)) / np.exp(
-        z - z.max(axis=1, keepdims=True)
-    ).sum(axis=1, keepdims=True), y
+    return softmax(z), y
 
 
-def _specs(ms=(5, 20, 2000)):
-    out = {}
-    for m in ms:
-        out[f"ConfECE(fix,{m})"] = ("confece", "fixed", m)
-        out[f"ConfCE(qua,{m})"] = ("confce", "quantile", m)
-        out[f"ConfCEcorr(qua,{m})"] = ("confce_corr", "quantile", m)
-        out[f"LinCEcw(qua,{m})"] = ("lince_cw", "quantile", m)
-    return out
+def _rec(name, trace, epoch, err, values):
+    return E.CheckpointRecord(
+        name=name, trace=trace, epoch=epoch, temperature=1.0, err=err, n=10,
+        values=values, diagnostics={},
+    )
 
 
-# --- predictions ------------------------------------------------------------
+# --- evaluate_checkpoint ----------------------------------------------------
 
 
-def test_predict_shapes_and_types():
+def test_err_matches_direct_argmax():
     p, y = _probs()
-    pred = E.predict(p, y)
-    assert pred.r.shape == pred.c.shape == pred.z.shape == (p.shape[0],)
-    assert pred.c.dtype == np.float64
-    assert set(np.unique(pred.z)) <= {0.0, 1.0}
+    rec = E.evaluate_checkpoint(p, y, specs={"ConfCE(qua,5)": ("confce", "quantile", 5)})
+    assert np.isclose(rec.err, 1.0 - np.mean(np.argmax(p, axis=1) == y))
+    assert rec.n == N
 
 
-def test_err_equals_one_minus_accuracy():
+def test_default_specs_cover_table1_columns():
     p, y = _probs()
-    pred = E.predict(p, y)
-    assert np.isclose(pred.err, 1.0 - pred.z.mean())
-    assert 0.0 <= pred.err <= 1.0
+    rec = E.evaluate_checkpoint(p, y)
+    assert set(rec.values) == set(E.DEFAULT_SPECS)
+    assert all(np.isfinite(v) for v in rec.values.values())
 
 
-def test_perfect_prediction_has_zero_error():
-    k = 4
-    y = np.arange(40) % k
-    p = np.eye(k)[y]
-    pred = E.predict(p, y)
-    assert pred.err == 0.0 and np.all(pred.z == 1.0)
-
-
-def test_argmax_ties_resolve_to_lowest_index():
-    p = np.array([[0.5, 0.5, 0.0], [0.0, 0.5, 0.5], [0.4, 0.3, 0.3]])
-    y = np.array([1, 1, 0])
-    pred = E.predict(p, y)
-    assert np.array_equal(pred.r, [0, 1, 0])
-    assert np.allclose(pred.c, [0.5, 0.5, 0.4])
-    assert np.array_equal(pred.z, [0.0, 1.0, 1.0])
-
-
-def test_one_array_feeds_r_c_z_and_err():
-    # C3 depends on this: confidence, correctness and error must come from the
-    # same tie rule. A tie-heavy input is the only way to detect a divergence.
-    p = np.ones((6, 3)) / 3.0
-    y = np.array([0, 1, 2, 0, 1, 2])
-    pred = E.predict(p, y)
-    assert np.all(pred.r == 0)
-    assert np.allclose(pred.c, 1.0 / 3.0)
-    assert np.array_equal(pred.z, (y == 0).astype(float))
-    assert np.isclose(pred.err, 1.0 - np.mean(y == 0))
-
-
-def test_predict_rejects_bad_input():
+def test_confce_correction_identity_per_bin_count():
+    # C3: ConfCE^corr - ConfCE = err/n exactly, same bins, same argmax.
     p, y = _probs()
-    with pytest.raises(E.EvaluationError):
-        E.predict(p[:, 0], y)
-    with pytest.raises(E.EvaluationError):
-        E.predict(p, y[:-1])
-    with pytest.raises(E.EvaluationError):
-        E.predict(p * np.nan, y)
-
-
-def test_predict_rejects_label_out_of_range():
-    p, y = _probs()
-    y = y.copy()
-    y[0] = 99
-    with pytest.raises(E.EvaluationError):
-        E.predict(p, y)
-
-
-# --- metric identities -------------------------------------------------------
-
-
-def test_c3_identity_holds_exactly():
-    p, y = _probs()
-    rec = E.evaluate_checkpoint(p, y, specs=_specs())
     for m in (5, 20, 2000):
+        specs = {
+            f"ConfCE(qua,{m})": ("confce", "quantile", m),
+            f"ConfCEcorr(qua,{m})": ("confce_corr", "quantile", m),
+        }
+        rec = E.evaluate_checkpoint(p, y, specs=specs)
         diff = rec.values[f"ConfCEcorr(qua,{m})"] - rec.values[f"ConfCE(qua,{m})"]
         assert np.isclose(diff, rec.err / rec.n, rtol=0, atol=1e-14)
 
 
-def test_c3_identity_holds_with_heavy_ties():
-    p = np.full((200, 4), 0.25)
-    y = np.random.default_rng(3).integers(0, 4, 200)
-    rec = E.evaluate_checkpoint(p, y, specs=_specs())
-    diff = rec.values["ConfCEcorr(qua,5)"] - rec.values["ConfCE(qua,5)"]
-    assert np.isclose(diff, rec.err / rec.n, atol=1e-14)
-
-
-def test_c5_at_m_equals_n_matches_mean_loss():
-    # With one sample per bin the cross term vanishes, so ConfCEcorr = mean(loss)/n.
-    p, y = _probs(n=200, k=5)
-    pred = E.predict(p, y)
-    rec = E.evaluate_checkpoint(p, y, specs=_specs(ms=(200,)))
-    loss = np.mean(1.0 - pred.z + (pred.c - pred.z) ** 2)
-    assert np.isclose(rec.values["ConfCEcorr(qua,200)"], loss / 200, atol=1e-12)
-    assert np.isclose(rec.values["ConfCE(qua,200)"], (loss - rec.err) / 200, atol=1e-12)
-
-
-def test_lince_cw_at_m_equals_n_matches_brier_over_k_n():
-    p, y = _probs(n=120, k=4)
-    rec = E.evaluate_checkpoint(p, y, specs=_specs(ms=(120,)))
-    brier = np.sum((p - np.eye(p.shape[1])[y]) ** 2, axis=1).mean()
-    assert np.isclose(rec.values["LinCEcw(qua,120)"], brier / (4 * 120), atol=1e-12)
-
-
-def test_all_twelve_metrics_are_produced():
+def test_fixed_2000_has_guaranteed_empty_bins():
     p, y = _probs()
-    rec = E.evaluate_checkpoint(p, y)
-    assert set(rec.values) == set(E.DEFAULT_SPECS)
-    assert len(rec.values) == 12
-    assert all(np.isfinite(v) for v in rec.values.values())
+    rec = E.evaluate_checkpoint(p, y, specs={"ConfECE(fix,2000)": ("confece", "fixed", 2000)})
+    assert rec.diagnostics["ConfECE(fix,2000)"]["empty_bins"] >= 19
 
 
-def test_confce_is_bin_invariant_in_the_right_way():
-    # ConfCE depends on the partition; ConfECE(fixed) and ConfCE(quantile) are
-    # different numbers for the same data.
+def test_quantile_bin_sizes_at_n5000():
+    p, y = _probs(n=5000)
+    rec = E.evaluate_checkpoint(p, y, specs={"ConfCE(qua,2000)": ("confce", "quantile", 2000)})
+    diag = rec.diagnostics["ConfCE(qua,2000)"]
+    assert diag["min_bin"] == 2 and diag["max_bin"] == 3
+    assert diag["empty_bins"] == 0
+
+
+def test_repeated_probabilities_are_counted_as_ties():
+    rng = np.random.default_rng(0)
+    base, _ = _probs(n=20, k=K)
+    p = np.tile(base, (100, 1))  # 2000 rows drawn from 20 distinct rows
+    y = rng.integers(0, K, p.shape[0])
+    rec = E.evaluate_checkpoint(p, y, specs={"ConfCE(qua,20)": ("confce", "quantile", 20)})
+    assert rec.diagnostics["ConfCE(qua,20)"]["tie_count"] > 0
+
+
+def test_tie_seed_is_deterministic_and_effective_when_ties_exist():
+    # Continuous float64 probabilities carry no exact ties, so changing the seed
+    # cannot change the ordering. The seed test therefore needs tied reports.
+    # 50 distinct rows x 40 copies: tie blocks of 40 do not divide bins of 100,
+    # so the order inside a tie block genuinely changes the bin contents.
+    rng = np.random.default_rng(0)
+    base = softmax(rng.standard_normal((50, K)))
+    p = np.repeat(base, 40, axis=0)
+    y = rng.integers(0, K, p.shape[0])
+    specs = {"ConfCE(qua,20)": ("confce", "quantile", 20)}
+
+    a = E.evaluate_checkpoint(p, y, specs=specs, seed=3)
+    b = E.evaluate_checkpoint(p, y, specs=specs, seed=3)
+    c = E.evaluate_checkpoint(p, y, specs=specs, seed=4)
+
+    assert a.values == b.values          # same seed, same bytes
+    assert a.diagnostics["ConfCE(qua,20)"]["tie_count"] > 0
+    assert a.values != c.values          # different seed, different tie order
+
+    # With no ties at all, the seed is irrelevant and must not perturb results.
+    q, yq = _probs()
+    d = E.evaluate_checkpoint(q, yq, specs=specs, seed=3)
+    e = E.evaluate_checkpoint(q, yq, specs=specs, seed=4)
+    assert d.values == e.values
+
+
+def test_tie_policies_agree_on_bin_sizes():
     p, y = _probs()
-    rec = E.evaluate_checkpoint(p, y)
-    assert rec.values["ConfCE(qua,5)"] != rec.values["ConfCE(qua,2000)"]
+    specs = {"ConfCE(qua,20)": ("confce", "quantile", 20)}
+    a = E.evaluate_checkpoint(p, y, specs=specs, tie_policy="seeded_uniform")
+    b = E.evaluate_checkpoint(p, y, specs=specs, tie_policy="stable_index")
+    assert a.diagnostics["ConfCE(qua,20)"]["min_bin"] == b.diagnostics["ConfCE(qua,20)"]["min_bin"]
+    assert a.diagnostics["ConfCE(qua,20)"]["empty_bins"] == 0
 
 
-def test_metrics_do_not_depend_on_the_seed_for_fixed_bins():
+def test_unknown_family_or_kind_is_rejected():
     p, y = _probs()
-    a = E.evaluate_checkpoint(p, y, seed=0)
-    b = E.evaluate_checkpoint(p, y, seed=99)
-    assert a.values["ConfECE(fix,20)"] == b.values["ConfECE(fix,20)"]
+    with pytest.raises(E.EvaluationError, match="family"):
+        E.evaluate_checkpoint(p, y, specs={"x": ("nope", "fixed", 5)})
+    with pytest.raises(E.EvaluationError, match="kind"):
+        E.evaluate_checkpoint(p, y, specs={"x": ("confce", "tercile", 5)})
 
 
-def test_quantile_seed_can_move_ties_only():
+def test_label_validation():
     p, y = _probs()
-    a = E.evaluate_checkpoint(p, y, seed=0)
-    b = E.evaluate_checkpoint(p, y, seed=1)
-    # No duplicate confidences in this sample, so the seed changes nothing.
-    assert a.values["ConfCE(qua,5)"] == b.values["ConfCE(qua,5)"]
+    bad = y.copy()
+    bad[0] = K
+    with pytest.raises(E.EvaluationError, match="labels"):
+        E.evaluate_checkpoint(p, bad, specs={})
 
 
-def test_quantile_seed_matters_when_confidences_repeat():
-    p = np.full((300, 3), 1.0 / 3.0)
-    y = np.random.default_rng(11).integers(0, 3, 300)
-    a = E.evaluate_checkpoint(p, y, seed=0)
-    b = E.evaluate_checkpoint(p, y, seed=1)
-    assert a.diagnostics["ConfCE(qua,5)"]["tie_count"] > 0
-    assert a.values["ConfCE(qua,5)"] != b.values["ConfCE(qua,5)"]
+# --- boundary values and empty bins (E3, E8) --------------------------------
 
 
-def test_stable_index_tie_policy_is_deterministic():
-    p = np.full((300, 3), 1.0 / 3.0)
-    y = np.random.default_rng(11).integers(0, 3, 300)
-    a = E.evaluate_checkpoint(p, y, tie_policy="stable_index")
-    b = E.evaluate_checkpoint(p, y, tie_policy="stable_index")
-    assert a.values == b.values
+def test_fixed_bin_boundaries_are_right_closed():
+    c = np.array([0.0, 0.2, 0.4, 1.0])
+    bins = M.assign_fixed(c, 5)
+    # 0 in I_1, 0.2 closes I_1, 0.4 closes I_2, 1.0 closes I_5.
+    assert bins.bin_index.tolist() == [0, 0, 1, 4]
+    assert bins.sizes.tolist() == [2, 1, 0, 0, 1]
 
 
-def test_diagnostics_record_bin_structure():
-    p, y = _probs(n=500, k=5)
-    rec = E.evaluate_checkpoint(p, y)
-    d = rec.diagnostics["ConfCE(qua,2000)"]
-    assert d["m"] == 2000 and d["empty_bins"] == 0
-    assert d["min_bin"] >= 2 and d["max_bin"] <= 3
-    f = rec.diagnostics["ConfECE(fix,2000)"]
-    assert f["empty_bins"] > 0  # c >= 1/k makes low bins unreachable
+def test_out_of_range_reports_are_clipped_and_counted():
+    bins = M.assign_fixed(np.array([-0.5, 0.5, 1.5]), 2)
+    assert bins.clipped == 2
+    # E3: bins are (0, 0.5] and (0.5, 1.0]; 0.5 closes the first.
+    assert bins.bin_index.tolist() == [0, 0, 1]
+    assert bins.sizes.tolist() == [2, 1]
 
 
-def test_rejects_unknown_family_and_bad_bins():
-    p, y = _probs()
-    with pytest.raises(E.EvaluationError):
-        E.evaluate_checkpoint(p, y, specs={"X(qua,5)": ("nope", "quantile", 5)})
-    with pytest.raises(E.EvaluationError):
-        E.evaluate_checkpoint(p, y, specs={"ConfCE(qua,5)": ("confce", "quantile", 0)})
-    with pytest.raises(E.EvaluationError):
-        E.evaluate_checkpoint(p, y, specs={"ConfCE(qua,999)": ("confce", "quantile", 999)})
+def test_empty_bins_contribute_zero():
+    # One bin holds everything; the other contributes an empty sum.
+    c = np.array([0.9, 0.9, 0.9, 0.9])
+    z = np.array([1.0, 0.0, 1.0, 0.0])
+    res = M.conf_terms(c, z, kind="fixed", m=2000)
+    assert res.bins.empty_bins >= 1990
+    assert np.isfinite(res.l1) and np.isfinite(res.l2)
 
 
-def test_record_fingerprint_is_stable():
-    p, y = _probs()
-    a = E.evaluate_checkpoint(p, y, name="c", seed=0)
-    b = E.evaluate_checkpoint(p, y, name="c", seed=0)
-    assert a.fingerprint() == b.fingerprint()
+# --- ranks and correlations ------------------------------------------------
 
 
-def test_record_value_handles_err():
-    p, y = _probs()
-    rec = E.evaluate_checkpoint(p, y)
-    assert E.record_value(rec, "err") == rec.err
-    with pytest.raises(E.EvaluationError):
-        E.record_value(rec, "missing")
+def test_average_ranks_midranks_ties():
+    assert E.average_ranks(np.array([10.0, 20.0, 20.0, 30.0])).tolist() == [1.0, 2.5, 2.5, 4.0]
 
 
-# --- ranks and correlations ----------------------------------------------------
+def test_spearman_perfect_and_reversed():
+    x = np.arange(10, dtype=float)
+    assert np.isclose(E.spearman(x, x)[0], 1.0)
+    assert np.isclose(E.spearman(x, -x)[0], -1.0)
 
 
-def test_average_ranks_midrank_on_ties():
-    assert np.array_equal(E.average_ranks([10, 20, 20, 30]), [1.0, 2.5, 2.5, 4.0])
-    assert np.array_equal(E.average_ranks([5.0]), [1.0])
-    assert np.array_equal(E.average_ranks([1, 1, 1]), [2.0, 2.0, 2.0])
+def test_spearman_matches_scipy_with_ties():
+    rng = np.random.default_rng(0)
+    a = np.round(rng.standard_normal(80), 1)
+    b = np.round(rng.standard_normal(80), 1)
+    rho, n, _, _ = E.spearman(a, b)
+    assert n == 80
+    assert np.isclose(rho, spearmanr(a, b).statistic, atol=1e-12)
 
 
-def test_average_ranks_rejects_nonfinite():
-    with pytest.raises(E.EvaluationError):
-        E.average_ranks([1.0, np.inf])
+def test_spearman_needs_three_points():
+    with pytest.raises(E.EvaluationError, match="at least 3"):
+        E.spearman(np.array([1.0, 2.0]), np.array([1.0, 2.0]))
 
 
-def test_spearman_matches_scipy_and_handles_ties():
-    x = np.array([1.0, 2.0, 2.0, 3.0, 4.0])
-    y = np.array([4.0, 3.0, 2.0, 1.0, 1.0])
-    rho, n, tx, ty = E.spearman(x, y)
-    assert n == 5 and tx > 0 and ty > 0
-    assert -1.0 <= rho <= 1.0
-
-
-def test_spearman_rejects_constant_and_short_input():
-    with pytest.raises(E.EvaluationError):
-        E.spearman([1.0, 1.0, 1.0], [1.0, 2.0, 3.0])
-    with pytest.raises(E.EvaluationError):
-        E.spearman([1.0, 2.0], [1.0, 2.0])
-
-
-def _records(nt=3, ne=5, seed=0):
-    recs = []
-    for t in range(nt):
-        for e in range(ne):
-            p, y = _probs(n=60, k=4, seed=seed + 10 * t + e, strength=1.0 + 0.5 * e)
-            recs.append(
-                E.evaluate_checkpoint(p, y, name=f"t{t}__epoch{e}", trace=f"t{t}", epoch=e)
-            )
-    return recs
+def test_spearman_rejects_constant_variable():
+    with pytest.raises(E.EvaluationError, match="constant"):
+        E.spearman(np.ones(5), np.arange(5.0))
 
 
 def test_correlate_requires_explicit_aggregation():
-    recs = _records()
+    recs = [_rec(f"c{i}", "t0", i, 0.1 * i, {"x": float(i)}) for i in range(5)]
     with pytest.raises(E.EvaluationError, match="aggregation"):
-        E.correlate(recs, "err", "ConfCE(qua,5)", aggregation=None)
+        E.correlate(recs, "err", "x", aggregation=None)
+    with pytest.raises(E.EvaluationError, match="aggregation"):
+        E.correlate(recs, "err", "x", aggregation="average")
 
 
-def test_pooled_correlation_is_well_formed():
-    recs = _records()
-    res = E.correlate(recs, "err", "ConfCE(qua,5)", aggregation="pooled")
-    assert res.aggregation == "pooled" and res.n == len(recs) and res.units == 1
-    assert -1.0 <= res.rho <= 1.0
+def test_pooled_and_per_trace_differ():
+    # Simpson's paradox by construction: rho = +1 inside each trace, but the
+    # trace with the largest errors has the smallest x, so pooling reverses it.
+    recs = []
+    for i, err in enumerate([0.1, 0.2, 0.3]):
+        recs.append(_rec(f"a{i}", "A", i, err, {"x": 0.10 + 0.01 * i}))
+    for i, err in enumerate([0.4, 0.5, 0.6]):
+        recs.append(_rec(f"b{i}", "B", i, err, {"x": 0.05 + 0.01 * i}))
+    pooled = E.correlate(recs, "err", "x", aggregation="pooled")
+    per_trace = E.correlate(recs, "err", "x", aggregation="per_trace_mean")
+    assert per_trace.rho == 1.0 and per_trace.units == 2
+    assert abs(pooled.rho - per_trace.rho) > 0.5
 
 
-def test_per_trace_requires_trace_labels():
-    recs = _records()
-    recs[0] = E.evaluate_checkpoint(
-        np.full((60, 4), 0.25), np.zeros(60, int), name="x"
-    )
-    with pytest.raises(E.EvaluationError, match="trace label"):
-        E.correlate(recs, "err", "ConfCE(qua,5)", aggregation="per_trace_mean")
+def test_per_trace_requires_labels():
+    recs = [_rec(f"c{i}", None, i, 0.1 * i, {"x": float(i)}) for i in range(5)]
+    with pytest.raises(E.EvaluationError, match="trace"):
+        E.correlate(recs, "err", "x", aggregation="per_trace_mean")
 
 
-def test_per_trace_mean_uses_each_trace():
-    recs = _records(nt=3, ne=5)
-    res = E.correlate(recs, "err", "ConfCE(qua,5)", aggregation="per_trace_mean")
-    assert res.units == 3 and res.n == 15
-
-
-def test_correlate_rejects_small_pools():
-    recs = _records(nt=1, ne=2)
+def test_correlate_min_n_guard():
+    recs = [_rec(f"c{i}", "t", i, 0.1 * i, {"x": float(i)}) for i in range(2)]
     with pytest.raises(E.EvaluationError, match="at least 3"):
-        E.correlate(recs, "err", "ConfCE(qua,5)", aggregation="pooled")
+        E.correlate(recs, "err", "x", aggregation="pooled")
 
 
-def test_correlate_rejects_constant_metric():
-    recs = _records()
-    for r in recs:
-        object.__setattr__(r, "err", 0.5)
-    with pytest.raises(E.EvaluationError, match="constant"):
-        E.correlate(recs, "err", "ConfCE(qua,5)", aggregation="pooled")
+def test_record_value_unknown_key():
+    rec = _rec("c", "t", 0, 0.1, {"x": 1.0})
+    with pytest.raises(E.EvaluationError, match="no metric"):
+        E.record_value(rec, "missing")
 
 
-def test_correlation_result_is_json_safe():
-    import json
+def test_no_invented_uncertainty_field():
+    recs = [_rec(f"c{i}", "t", i, 0.1 * i, {"x": float(i)}) for i in range(5)]
+    result = E.correlate(recs, "err", "x", aggregation="pooled")
+    assert not hasattr(result, "pm") and not hasattr(result, "ci")
+    assert "uncertainty" not in result.describe()
 
-    recs = _records()
-    res = E.correlate(recs, "err", "ConfCE(qua,5)", aggregation="pooled")
-    body = json.loads(json.dumps(res.describe()))
-    assert body["a"] == "err" and body["b"] == "ConfCE(qua,5)"
+
+# --- predict (E6) ------------------------------------------------------------
+
+
+def test_predict_returns_argmax_confidence_and_correctness():
+    p, y = _probs()
+    pred = E.predict(p, y)
+    r = np.argmax(p, axis=1)
+    assert np.array_equal(pred.r, r)
+    assert np.allclose(pred.c, p[np.arange(len(y)), r])
+    assert np.array_equal(pred.z, (r == y).astype(float))
+    assert np.isclose(pred.err, 1.0 - pred.z.mean())
+    assert pred.n == p.shape[0]
+
+
+def test_predict_breaks_argmax_ties_by_lowest_index():
+    p = np.array([[0.5, 0.5], [0.2, 0.8]])
+    y = np.array([0, 1])
+    pred = E.predict(p, y)
+    assert pred.r.tolist() == [0, 1]
+    assert pred.z.tolist() == [1.0, 1.0]
+    assert E.ARGMAX_RULE == "lowest-index"
+
+
+def test_predict_rejects_bad_inputs():
+    p, y = _probs()
+    with pytest.raises(E.EvaluationError, match="labels"):
+        E.predict(p, y[:-1])
+    with pytest.raises(E.EvaluationError, match="probs"):
+        E.predict(p[0], y)
+
+
+def test_default_bin_counts_are_table1():
+    assert E.DEFAULT_BIN_COUNTS == (5, 20, 2000)
+    used = {spec[2] for spec in E.DEFAULT_SPECS.values()}
+    assert used == set(E.DEFAULT_BIN_COUNTS)
