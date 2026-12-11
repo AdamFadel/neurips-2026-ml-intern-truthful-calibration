@@ -1,0 +1,12 @@
+# Exact CPU/test environment verified on CPython 3.12.16.
+# Install with: python -m pip install -r requirements-lock.txt
+#
+# The real reproduction's training stack (torch/torchvision/timm and
+# CIFAR-100) is intentionally separate: this lock is for metrics, tests,
+# reporting, and the synthetic self-check.
+
+numpy==2.5.5
+scipy==1.18.1
+PyYAML==6.0.4
+pytest==9.2.0
+hypothesis==6.170.40
